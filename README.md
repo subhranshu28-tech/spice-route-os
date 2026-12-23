@@ -2,9 +2,9 @@
 
 A polished, single-file restaurant operations demo built from the uploaded **AgentX Restaurant OS** prototype, with ideas inspired by [Raktim94/orderrestro](https://github.com/Raktim94/orderrestro) and the AgentX pricing scope (POS, QR ordering, booking, stock, staff, reviews and payments).
 
-**Live demo:** https://subhranshu28-tech.github.io/spice-route-os/
+**Live demo (static preview):** https://subhranshu28-tech.github.io/spice-route-os/
 
-> This is a front-end prototype. Data is stored in the browser's `localStorage`; there is no real backend, authentication, payment gateway or printer integration. Use it to explore the workflows and demo the product.
+> **v2.0 — Node.js + SQLite backend & thermal billing.** The app now ships with a real Node.js HTTP backend (`server/`) and SQLite database (`node:sqlite`), plus a complete 80mm/58mm thermal bill + KOT printing pipeline (browser print fallback and direct ESC/POS over TCP port 9100). When the backend is not running the UI still works in **offline localStorage mode**. Payments are still verified manually (no payment gateway).
 
 ## What's inside
 
@@ -22,7 +22,9 @@ A polished, single-file restaurant operations demo built from the uploaded **Age
 - **Payments**
   - POS checkout supports UPI, Cash, Card and Split modes.
   - QR table orders can be paid at the counter or generate a UPI deep link for the configured UPI ID.
-- **Settings** for restaurant profile, GST, printer, UPI ID and Google review link.
+- **Settings** for restaurant profile, GST, UPI ID, Google review link and **POS Printer** (paper width, connection mode, host/port, auto-print bill/KOT, copies).
+- **Print Centre** (under *Front of House & POS*) with live printer status, print queue/history stored in SQLite, test print, one-click reprint and mark-printed actions.
+- **Server-authoritative billing** — every POS order is re-priced on the server (GST/CGST/SGST, discounts, sequential `ORD-####`, `INV-YYYY-####`, `KOT-####`) and persisted to SQLite.
 - **Switching outlets** between three seeded demo restaurants.
 
 ## Demo credentials
@@ -37,14 +39,57 @@ The app opens in **Guest preview** so you can explore without signing in. Click 
 
 ## Run locally
 
-This is a static site. No build step is required to preview, but the project includes a tiny copy-based build:
+Requirements: **Node.js >= 22.5** (uses the built-in `node:sqlite` module — no npm dependencies are needed).
 
 ```bash
-pnpm build
-pnpm preview   # http://127.0.0.1:4173
+npm start            # or: pnpm start   -> http://localhost:4173
+npm run dev          # auto-restart on server file changes
+npm test             # backend API + print queue tests (node:test)
+PORT=4173 node server/index.js
 ```
 
-Or just open `index.html` in a browser. An internet connection is needed for the CDN assets (Tailwind CSS, Font Awesome, Chart.js, QRCode.js, Google Fonts and food images).
+Open **http://localhost:4173**. The server serves `index.html` and the `/api/*` endpoints from the same origin, so the UI automatically connects to the SQLite backend (the sidebar footer shows *Node + SQLite connected*).
+
+`npm run build` creates a static `dist/` bundle for hosting on GitHub Pages. Without the backend, `dist/index.html` still runs in offline demo mode using `localStorage`.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `4173` | HTTP port |
+| `HOST` | `0.0.0.0` | Bind address |
+| `DATA_DIR` | `./data` | Folder for `spice-route.db` (SQLite) |
+| `PRINTER_HOST` | — | Default network printer IP if an outlet has none configured |
+| `PRINTER_PORT` | `9100` | Default raw ESC/POS TCP port |
+
+### Backend API
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health` | Service, SQLite and printer status |
+| `GET` / `PUT` / `DELETE` | `/api/state` | Load, save or reset the full app state in SQLite |
+| `POST` | `/api/auth/login` · `/api/auth/logout` | PIN sign-in for staff (returns a session token) |
+| `POST` | `/api/orders` | Create a POS order: server computes GST/discount/totals, assigns `ORD/INV/KOT` numbers, updates tables/customers/notifications and creates print jobs |
+| `GET` / `POST` | `/api/print-jobs` | List the print queue or enqueue a `BILL` / `KOT` / `TEST` job |
+| `PATCH` | `/api/print-jobs/:id` | Mark a job printed/failed/queued |
+| `POST` | `/api/print-jobs/:id/retry` | Retry / reprint a job |
+| `DELETE` | `/api/print-jobs` | Clear print history |
+| `POST` | `/api/printers/test` | Enqueue a test bill using the outlet's saved printer settings |
+| `POST` | `/api/public/bookings` · `/api/public/reviews` | Guest booking and review submission |
+
+### Thermal printing (80mm / 58mm)
+
+Each outlet stores `printSettings` (`connection: 'browser' | 'network'`, `host`, `port`, `printerName`, `paperWidth: '80mm' | '58mm'`, `autoPrintBill`, `autoPrintKot`, `copies`).
+
+- **Browser / System Print** — the backend creates a print job and the UI renders a pixel-accurate thermal receipt (`80mm` = 48 cols / `58mm` = 32 cols) into the print area and opens the system print dialog. Works with any OS printer or PDF printer.
+- **Network Thermal Printer (ESC/POS)** — if `connection` is `network` and a host is set, the backend opens a TCP connection to `host:port` (default `9100`), sends raw ESC/POS commands (`server/escpos.js`) with bold headers, alignment, line wrapping, totals, GST breakup, payment details, cash drawer kick on cash payments and auto-cut, then marks the job `printed`. If the printer is unreachable, the job is marked `failed` with an error and the UI falls back to browser printing.
+- **POS flow** — on *Settle & Print*, the payment modal lets the cashier choose UPI / Cash / Card / Split, enter cash received (change auto-calculated), and tick *Print GST Bill* and/or *Print KOT*. Bill auto-prints when paid; KOT auto-prints for kitchen tickets. Orders, dashboard and Print Centre all have one-tap Bill / KOT reprint buttons.
+
+### Print environment notes
+
+- For 58mm rolls choose **58mm** in Settings → POS Printer; the ESC/POS builder and browser receipt both switch to 32-character wrapping.
+- Most Wi-Fi/Ethernet thermal printers (Epson TM, TVS RP, Everycom, etc.) listen on raw port `9100`. Keep the printer on the same LAN as the server.
+- Cash drawer kick is sent automatically on **Cash** payments (pin 2 pulse in ESC/POS).
 
 ## Deploy to GitHub Pages
 
@@ -62,8 +107,8 @@ This builds `dist/`, pushes it to the `gh-pages` branch and GitHub Pages serves 
 
 ## Demo / production notes
 
-- Replace the demo PINs and move authentication/authorization checks to a real backend before production.
+- Replace the demo PINs and add proper session expiry / HTTPS before production. Staff login currently issues an in-memory session token stored in SQLite (`sessions` table) and role checks remain in the UI.
 - `spiceroutebistro@upi` is a placeholder UPI ID; update it in **Settings → UPI ID**. Real payments need a payment gateway or verified UPI flow with server-side confirmation.
 - QR order payments and UPI links are marked **Pending** until the restaurant verifies them; no money is collected by this demo.
-- Reviews, bookings, orders and settings live only in the current browser's `localStorage`. Use **Reset demo** to restore the seed data.
-- Bill printing uses the browser print dialog; hardware, domain, taxes and support scope are separate from the prototype.
+- State is persisted in `data/spice-route.db` (gitignored). Use **Reset demo** in the sidebar to restore seed data.
+- Fonts, Tailwind, Font Awesome, Chart.js and QRCode.js load from CDNs, so an internet connection is needed for full styling and charts.
