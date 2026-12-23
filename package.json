@@ -1,0 +1,11 @@
+{
+  "name": "spice-route-os",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Spice Route OS — restaurant management, QR ordering, POS and booking demo (AgentX details).",
+  "scripts": {
+    "build": "rm -rf dist && mkdir -p dist && cp index.html dist/index.html && cp -r assets dist/assets 2>/dev/null || true && cp favicon.svg dist/favicon.svg 2>/dev/null || true && cp .nojekyll dist/.nojekyll 2>/dev/null || true",
+    "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist",
+    "deploy": "bash scripts/publish-pages.sh"
+  }
+}
