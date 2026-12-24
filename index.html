@@ -192,6 +192,50 @@
     .print-area-stack { background: #fff; }
     .print-page-break { page-break-after: always; break-after: page; }
 
+    /* Staff login page */
+    .login-shell {
+      background:
+        radial-gradient(1000px 640px at 88% -12%, rgba(239, 107, 31, 0.34), transparent 62%),
+        radial-gradient(760px 560px at 4% 108%, rgba(255, 177, 120, 0.18), transparent 60%),
+        linear-gradient(135deg, #120D0A 0%, #1C120D 48%, #2A1409 100%);
+    }
+    .login-brand-panel {
+      background:
+        radial-gradient(380px 340px at 100% 0%, rgba(239, 107, 31, 0.22), transparent 70%),
+        linear-gradient(165deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.01));
+    }
+    .login-input {
+      width: 100%;
+      border-radius: 14px;
+      border: 1px solid #E8DED1;
+      background: #FFFFFF;
+      padding: 12px 14px;
+      font-size: 14px;
+      color: #2C241F;
+    }
+    .login-input::placeholder { color: #AC9B87; }
+    .login-demo-btn {
+      transition: border-color .15s ease, background .15s ease, transform .15s ease;
+    }
+    .login-demo-btn:hover {
+      border-color: #EF6B1F;
+      background: #FFF6EE;
+      transform: translateY(-1px);
+    }
+    .login-submit {
+      background: linear-gradient(135deg, #EF6B1F, #C94914);
+      box-shadow: 0 14px 30px -12px rgba(210, 84, 28, 0.65);
+      transition: filter .15s ease, transform .15s ease;
+    }
+    .login-submit:hover:not(:disabled) { filter: brightness(1.06); transform: translateY(-1px); }
+    .login-submit:disabled { opacity: .72; cursor: wait; transform: none; }
+
+    /* Quick tender buttons & checkout feedback */
+    .tender-chip {
+      transition: all .12s ease;
+    }
+    .tender-chip:hover { border-color: #EF6B1F; background: #FFF6EE; color: #AE4216; }
+
     /* Thermal Print Styling */
     @media print {
       @page { margin: 0; }
@@ -327,9 +371,9 @@
         // Demo auth (front-end). Replace with real backend auth in production.
         staffSession: null,
         staffAccounts: [
-          { id: 'U-1', name: 'Vikram (Owner)', role: 'owner', pin: '2468' },
-          { id: 'U-2', name: 'Rohan (Manager)', role: 'manager', pin: '1357' },
-          { id: 'U-3', name: 'Ananya (Staff)', role: 'staff', pin: '1111' }
+          { id: 'U-1', name: 'Vikram (Owner)', role: 'owner', email: 'owner@spiceroute.in', pin: '2468' },
+          { id: 'U-2', name: 'Rohan (Manager)', role: 'manager', email: 'manager@spiceroute.in', pin: '1357' },
+          { id: 'U-3', name: 'Ananya (Staff)', role: 'staff', email: 'staff@spiceroute.in', pin: '1111' }
         ],
         reviewDraft: { name: '', rating: 5, message: '' },
         reviews: [
@@ -819,14 +863,46 @@
     // BACKEND BRIDGE — Node.js + SQLite REST API with offline fallback
     // =====================================================================
     const API_BASE = (location.protocol === 'http:' || location.protocol === 'https:') ? '' : null;
+    const SESSION_TOKEN_KEY = 'SPICE_ROUTE_SESSION_TOKEN_V1';
     let API_ONLINE = false;
     let saveSyncTimer = null;
+    let AUTH_BOOTING = false;
+    let loginBusy = false;
+
+    function getSessionToken() {
+      try { return localStorage.getItem(SESSION_TOKEN_KEY) || null; } catch (e) { return null; }
+    }
+    function setSessionToken(token) {
+      try {
+        if (token) localStorage.setItem(SESSION_TOKEN_KEY, token);
+        else localStorage.removeItem(SESSION_TOKEN_KEY);
+      } catch (e) { /* storage unavailable */ }
+    }
+    function clearSessionToken() { setSessionToken(null); }
+
+    function handleUnauthorized() {
+      clearSessionToken();
+      STATE.staffSession = null;
+      if (saveSyncTimer) { clearTimeout(saveSyncTimer); saveSyncTimer = null; }
+      if (AUTH_BOOTING) return;
+      if (STATE.ui.mode !== 'LOGIN') {
+        STATE.ui.mode = 'LOGIN';
+        STATE.ui.sidebarOpen = false;
+        try { closeModal(); } catch (e) { /* ignore */ }
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE)); } catch (e) { /* ignore */ }
+        renderApp();
+        showToast('Your session has expired. Please sign in again.', 'warning');
+      }
+    }
 
     async function apiRequest(path, options = {}) {
       if (API_BASE === null) throw new Error('Offline file mode');
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      const token = options.noToken ? null : getSessionToken();
+      if (token) headers['x-session-token'] = token;
       const res = await fetch(API_BASE + path, {
         method: options.method || 'GET',
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined
       });
       const text = await res.text();
@@ -835,6 +911,7 @@
       if (!res.ok) {
         const err = new Error((json && json.error) || `Request failed (${res.status})`);
         err.status = res.status;
+        if (res.status === 401 && token && !options.skipAuthRedirect) handleUnauthorized();
         throw err;
       }
       return json;
@@ -859,13 +936,38 @@
       connection: 'browser', host: '', port: 9100, printerName: 'Counter Thermal Printer',
       paperWidth: '80mm', autoPrintBill: true, autoPrintKot: true, copies: 1
     };
+    const STAFF_EMAIL_FALLBACK = {
+      'U-1': 'owner@spiceroute.in',
+      'U-2': 'manager@spiceroute.in',
+      'U-3': 'staff@spiceroute.in'
+    };
+    const DEMO_STAFF_PINS = { 'U-1': '2468', 'U-2': '1357', 'U-3': '1111' };
 
     function normalizeState() {
       const seed = createInitialState();
       if (!STATE.ui) STATE.ui = seed.ui;
       if (!Array.isArray(STATE.staffAccounts) || !STATE.staffAccounts.length) STATE.staffAccounts = seed.staffAccounts;
+      STATE.staffAccounts = STATE.staffAccounts.map(a => ({
+        ...a,
+        email: a.email || STAFF_EMAIL_FALLBACK[a.id] || ''
+      }));
       if (!Array.isArray(STATE.reviews)) STATE.reviews = seed.reviews;
+      if (!Array.isArray(STATE.orders)) STATE.orders = [];
+      if (!Array.isArray(STATE.tables)) STATE.tables = [];
+      if (!Array.isArray(STATE.customers)) STATE.customers = [];
+      if (!Array.isArray(STATE.notifications)) STATE.notifications = [];
+      if (!Array.isArray(STATE.bookings)) STATE.bookings = [];
+      if (!Array.isArray(STATE.menu)) STATE.menu = [];
+      if (!Array.isArray(STATE.inventory)) STATE.inventory = [];
+      if (!Array.isArray(STATE.stockLogs)) STATE.stockLogs = [];
+      if (!STATE.ui.pos) STATE.ui.pos = seed.ui.pos;
+      if (!Array.isArray(STATE.ui.pos.cart)) STATE.ui.pos.cart = [];
+      if (!Array.isArray(STATE.ui.qrCart)) STATE.ui.qrCart = [];
+      if (!STATE.ui.qrCategory) STATE.ui.qrCategory = 'All';
+      if (!STATE.ui.qrDiet) STATE.ui.qrDiet = 'ALL';
       if (!STATE.ui.qrPaymentMethod) STATE.ui.qrPaymentMethod = 'counter';
+      if (STATE.ui.publicBookingConfirmation === undefined) STATE.ui.publicBookingConfirmation = null;
+      if (STATE.ui.qrOrderSuccess === undefined) STATE.ui.qrOrderSuccess = null;
       if (!Array.isArray(STATE.restaurants) || !STATE.restaurants.length) STATE.restaurants = seed.restaurants;
       if (!Array.isArray(STATE.printJobs)) STATE.printJobs = [];
       STATE.restaurants = STATE.restaurants.map(r => {
@@ -897,7 +999,7 @@
       } catch (e) {
         console.error('Failed saving state:', e);
       }
-      if (API_ONLINE) {
+      if (API_ONLINE && getSessionToken()) {
         clearTimeout(saveSyncTimer);
         saveSyncTimer = setTimeout(() => {
           apiRequest('/api/state', { method: 'PUT', body: { data: STATE } })
@@ -907,7 +1009,7 @@
     }
 
     async function pushStateNow() {
-      if (!API_ONLINE) return;
+      if (!API_ONLINE || !getSessionToken()) return;
       clearTimeout(saveSyncTimer);
       try { await apiRequest('/api/state', { method: 'PUT', body: { data: STATE } }); } catch (e) { console.warn(e); }
     }
@@ -918,7 +1020,7 @@
     }
 
     async function refreshPrintJobs() {
-      if (!API_ONLINE) return;
+      if (!API_ONLINE || !getSessionToken()) return;
       try {
         const rest = getActiveRestaurant();
         const res = await apiRequest(`/api/print-jobs?restaurantId=${encodeURIComponent(rest.id)}&limit=80`);
@@ -929,41 +1031,124 @@
       }
     }
 
+    function localAccountIdentifier(account) {
+      return account.email || STAFF_EMAIL_FALLBACK[account.id] || account.id;
+    }
+
+    function findLocalAccount(identifier) {
+      const needle = String(identifier || '').trim().toLowerCase();
+      if (!needle) return null;
+      return (STATE.staffAccounts || []).find(a => {
+        const keys = [a.id, a.email, STAFF_EMAIL_FALLBACK[a.id], a.name, String(a.name || '').replace(/\s*\(.*\)\s*$/, '')];
+        return keys.some(k => k && String(k).trim().toLowerCase() === needle);
+      }) || null;
+    }
+
+    function mergeServerState(serverState) {
+      if (!serverState) return;
+      ['orders', 'tables', 'customers', 'notifications', 'menu', 'inventory', 'stockLogs', 'bookings', 'reviews', 'printJobs', 'restaurants', 'staffAccounts'].forEach(k => {
+        if (serverState[k] !== undefined) STATE[k] = serverState[k];
+      });
+    }
+
     async function bootApp() {
-      applyHashRoute();
+      AUTH_BOOTING = true;
+      // A persisted session is never trusted until the backend re-verifies the token.
+      STATE.staffSession = null;
+      const bootHash = (location.hash || '').replace(/^#/, '');
+      const wantsPublic = bootHash === 'booking' || bootHash.startsWith('qr/');
+      let authed = false;
+
       if (API_BASE !== null) {
         try {
-          const res = await apiRequest('/api/state');
-          if (res && res.data) {
-            STATE = res.data;
+          const health = await apiRequest('/api/health', { skipAuthRedirect: true, noToken: true });
+          if (!health || !health.ok) throw new Error('Backend unavailable');
+          API_ONLINE = true;
+          let boot = await apiRequest('/api/bootstrap', { skipAuthRedirect: true, noToken: true });
+          if (!boot || !boot.data) {
+            // Fresh database: seed the first-run demo dataset (server allows seeding only while empty).
+            const seedState = createInitialState();
+            seedState.printJobs = [];
+            STATE = seedState;
             normalizeState();
-            API_ONLINE = true;
-          } else {
-            API_ONLINE = true;
-            normalizeState();
-            await pushStateNow();
+            try {
+              await apiRequest('/api/state', { method: 'PUT', body: { data: STATE }, skipAuthRedirect: true, noToken: true });
+            } catch (seedErr) {
+              // Another tab/client may have seeded the database first; only hard-fail on real errors.
+              if (seedErr.status !== 401 && seedErr.status !== 409) throw seedErr;
+            }
+            boot = await apiRequest('/api/bootstrap', { skipAuthRedirect: true, noToken: true });
           }
-          await refreshPrintJobs();
+          const token = getSessionToken();
+          if (token) {
+            try {
+              const me = await apiRequest('/api/auth/me', { skipAuthRedirect: true });
+              const full = await apiRequest('/api/state', { skipAuthRedirect: true });
+              if (full && full.data) {
+                STATE = full.data;
+                STATE.staffSession = { ...me.user, token, signedInAt: me.user.signedInAt || Date.now() };
+                authed = true;
+              }
+            } catch (e) {
+              clearSessionToken();
+              STATE.staffSession = null;
+            }
+          }
+          if (!authed) {
+            const publicData = boot && boot.data ? boot.data : null;
+            if (publicData) {
+              STATE = publicData;
+              normalizeState();
+            }
+            STATE.staffSession = null;
+            if (!wantsPublic) STATE.ui.mode = 'LOGIN';
+          } else {
+            normalizeState();
+            if (!wantsPublic && STATE.ui.mode !== 'ADMIN') STATE.ui.mode = 'ADMIN';
+            if (!canAccessModule(STATE.ui.activeModule)) STATE.ui.activeModule = 'dashboard';
+            await refreshPrintJobs();
+          }
         } catch (e) {
           API_ONLINE = false;
+          STATE.staffSession = null;
           console.info('Backend not reachable — using offline localStorage mode.');
+          if (!wantsPublic) STATE.ui.mode = 'LOGIN';
         }
+      } else {
+        API_ONLINE = false;
+        STATE.staffSession = null;
+        if (!wantsPublic) STATE.ui.mode = 'LOGIN';
       }
+      if (wantsPublic) applyHashRoute();
+      AUTH_BOOTING = false;
       renderApp();
     }
 
     async function resetDemoData() {
-      localStorage.removeItem(STORAGE_KEY);
+      if (!STATE.staffSession) { STATE.ui.mode = 'LOGIN'; renderApp(); return; }
+      if (!requireAction('canSettings', 'Only the Owner can reset demo data.')) return;
+      if (!confirm('Restore the demo environment to factory state? This clears orders, bookings and print history for the outlet.')) return;
+      const keepSession = STATE.staffSession;
       STATE = createInitialState();
       STATE.printJobs = [];
+      STATE.staffSession = keepSession;
+      STATE.ui.mode = 'ADMIN';
       normalizeState();
       if (API_ONLINE) {
         try {
           await apiRequest('/api/print-jobs', { method: 'DELETE' });
-          await apiRequest('/api/state', { method: 'PUT', body: { data: STATE } });
+          const res = await apiRequest('/api/state', { method: 'PUT', body: { data: STATE } });
+          // Server state owns redacted staff accounts + pins.
+          const fresh = await apiRequest('/api/state');
+          if (fresh && fresh.data) {
+            STATE = fresh.data;
+            normalizeState();
+            STATE.staffSession = keepSession;
+            STATE.ui.mode = 'ADMIN';
+          } else if (res) { /* ignore */ }
         } catch (e) { console.warn(e); }
       }
-      saveState();
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE)); } catch (e) { /* ignore */ }
       showToast('Demo environment restored to factory state', 'info');
       renderApp();
     }
@@ -973,7 +1158,7 @@
       return STATE.restaurants.find(r => r.id === STATE.ui.activeRestaurantId) || STATE.restaurants[0];
     }
 
-    // Role-based access (demo). For production, move to a real backend with proper auth.
+    // Role-based access — sessions are issued by the backend and enforced on API routes.
     const ROLE_PERMS = {
       owner: {
         label: 'Owner', allow: '*',
@@ -990,65 +1175,372 @@
         canSettings: false, canSubscription: false, canReports: false, canReviews: false, canRefund: false
       }
     };
-    function currentRole(){ return STATE.staffSession?.role || null; }
-    function canAccessModule(moduleId){
-      const role=currentRole(); if(!role) return true; // demo: open by default, but actions are gated
-      const p=ROLE_PERMS[role]; return p.allow==='*' ? true : p.allow.includes(moduleId);
+    function currentRole() {
+      const r = STATE.staffSession?.role;
+      return r && ROLE_PERMS[r] ? r : null;
     }
-    function requireAction(permission, message){
-      const role=currentRole();
-      if(!role){ showToast('Please sign in as staff to perform this action.', 'warning'); openStaffLoginModal(); return false; }
-      if(!ROLE_PERMS[role][permission]){ showToast(message || 'You do not have permission for this action.', 'error'); return false; }
+    function canAccessModule(moduleId) {
+      const role = currentRole();
+      if (!role) return false;
+      const p = ROLE_PERMS[role];
+      return p.allow === '*' ? true : p.allow.includes(moduleId);
+    }
+    function requireAction(permission, message) {
+      const role = currentRole();
+      if (!role) {
+        STATE.staffSession = null;
+        STATE.ui.mode = 'LOGIN';
+        closeModal();
+        renderApp();
+        showToast('Please sign in to continue.', 'warning');
+        return false;
+      }
+      if (!ROLE_PERMS[role][permission]) {
+        showToast(message || 'You do not have permission for this action.', 'error');
+        return false;
+      }
       return true;
     }
     function openStaffLoginModal() {
-      openModal(`
-        <div class="p-6">
-          <div class="flex items-center justify-between pb-3 border-b border-stone-100">
-            <div>
-              <h3 class="text-lg font-bold text-stone-900">Staff sign-in</h3>
-              <p class="text-xs text-stone-500 mt-0.5">Role-based access demo (Owner / Manager / Staff).</p>
-              <p class="text-[11px] text-stone-400 mt-1">Owner: all modules · Manager: operations, reviews &amp; reports · Staff: POS, orders, KDS, tables, bookings, QR.</p>
-            </div>
-            <button onclick="closeModal()" class="text-stone-400 hover:text-stone-600"><i class="fa-solid fa-xmark"></i></button>
-          </div>
-          <form onsubmit="handleStaffLogin(event)" class="mt-4 space-y-4">
-            <div>
-              <label class="block text-xs font-semibold text-stone-600 mb-1">Account</label>
-              <select name="accountId" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm">
-                ${(STATE.staffAccounts||[]).map(a => `<option value="${a.id}">${esc(a.name)} — ${esc(ROLE_PERMS[a.role].label)}</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-stone-600 mb-1">PIN</label>
-              <input name="pin" type="password" inputmode="numeric" maxlength="8" required placeholder="Enter PIN" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm" />
-              <p class="text-[11px] text-stone-500 mt-1.5">Demo PINs: Owner 2468 · Manager 1357 · Staff 1111</p>
-            </div>
-            <button type="submit" class="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-sm font-bold">Sign in</button>
-          </form>
-        </div>
-      `);
+      closeModal();
+      openLoginPage();
     }
-    async function handleStaffLogin(e){
-      e.preventDefault();
-      const fd=new FormData(e.target);
-      const account=(STATE.staffAccounts||[]).find(a=>a.id===fd.get('accountId'));
-      if(!account || String(fd.get('pin')||'').trim()!==account.pin){ showToast('Incorrect PIN', 'error'); return; }
-      let session = { id: account.id, name: account.name, role: account.role, signedInAt: Date.now() };
-      if (API_ONLINE) {
-        try {
-          await pushStateNow();
-          const res = await apiRequest('/api/auth/login', { method: 'POST', body: { accountId: account.id, pin: fd.get('pin') } });
-          if (res && res.user) session = { ...res.user, token: res.token };
-        } catch (err) {
-          showToast(err.message || 'Sign in failed', 'error');
-          return;
-        }
+
+    function openLoginPage() {
+      clearSessionToken();
+      if (saveSyncTimer) { clearTimeout(saveSyncTimer); saveSyncTimer = null; }
+      STATE.staffSession = null;
+      STATE.ui.mode = 'LOGIN';
+      STATE.ui.sidebarOpen = false;
+      closeModal();
+      if (location.hash && location.hash !== '#login') {
+        history.replaceState(null, '', location.pathname + location.search + '#login');
       }
-      STATE.staffSession = session;
-      saveState(); closeModal(); showToast(`Signed in as ${account.name} (${ROLE_PERMS[account.role].label})`); renderApp();
+      renderApp();
     }
-    function logoutStaff(){ STATE.staffSession=null; saveState(); showToast('Signed out', 'info'); renderApp(); }
+
+    function showLoginError(message) {
+      const box = document.getElementById('login-error');
+      const txt = document.getElementById('login-error-text');
+      if (box && txt) {
+        txt.textContent = message;
+        box.classList.remove('hidden');
+        box.classList.add('flex');
+      }
+    }
+
+    function clearLoginError() {
+      const box = document.getElementById('login-error');
+      if (box) {
+        box.classList.add('hidden');
+        box.classList.remove('flex');
+      }
+    }
+
+    function toggleLoginPinVisibility(btn) {
+      const input = document.getElementById('login-pin');
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      const icon = btn && btn.querySelector('i');
+      if (icon) icon.className = show ? 'fa-regular fa-eye-slash' : 'fa-regular fa-eye';
+      btn.setAttribute('aria-label', show ? 'Hide PIN' : 'Show PIN');
+    }
+
+    function setLoginSubmitBusy(busy) {
+      const btn = document.getElementById('login-submit');
+      const label = document.getElementById('login-submit-label');
+      if (!btn || !label) return;
+      btn.disabled = !!busy;
+      label.innerHTML = busy
+        ? '<i class="fa-solid fa-spinner fa-spin"></i> Verifying secure session...'
+        : '<i class="fa-solid fa-arrow-right-to-bracket"></i> Sign in to workspace';
+    }
+
+    function fillLoginDemo(accountId) {
+      const account = (STATE.staffAccounts || []).find(a => a.id === accountId);
+      if (!account) return;
+      const idEl = document.getElementById('login-identifier');
+      const pinEl = document.getElementById('login-pin');
+      const pin = account.pin || DEMO_STAFF_PINS[account.id] || '';
+      if (idEl) idEl.value = localAccountIdentifier(account);
+      if (pinEl) {
+        pinEl.value = pin;
+        if (pinEl.type === 'password') pinEl.focus(); else (idEl || pinEl).focus();
+      }
+      clearLoginError();
+    }
+
+    function renderLoginPage() {
+      const rest = getActiveRestaurant();
+      const accounts = (STATE.staffAccounts || []).slice(0, 4);
+      const year = new Date().getFullYear();
+      const todayLabel = new Date().toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+      const features = [
+        { icon: 'fa-cash-register', title: 'POS & GST billing', desc: 'Server-priced invoices, split tenders & change due' },
+        { icon: 'fa-print', title: 'Thermal bill + KOT', desc: '80mm / 58mm browser print or network ESC/POS' },
+        { icon: 'fa-fire-burner', title: 'Live KDS & tables', desc: 'Kitchen tickets, table status and order lifecycle' },
+        { icon: 'fa-shield-halved', title: 'Role-based access', desc: 'Owner, Manager and Staff sessions stored in SQLite' }
+      ];
+      return `
+        <div class="login-shell min-h-screen w-full flex items-center justify-center p-3 sm:p-6 lg:p-10 relative overflow-hidden">
+          <div class="pointer-events-none absolute -top-24 -right-24 w-96 h-96 rounded-full bg-orange-500/20 blur-3xl"></div>
+          <div class="pointer-events-none absolute -bottom-32 -left-16 w-[26rem] h-[26rem] rounded-full bg-amber-300/10 blur-3xl"></div>
+
+          <div class="relative w-full max-w-6xl grid grid-cols-1 lg:grid-cols-12 rounded-[30px] overflow-hidden shadow-2xl shadow-black/50 border border-white/10 bg-[#FFFBF6] animate-view">
+            <!-- Brand Story Panel -->
+            <section class="hidden lg:flex lg:col-span-5 login-brand-panel flex-col justify-between p-10 text-white relative overflow-hidden">
+              <div class="pointer-events-none absolute -top-16 -left-16 w-64 h-64 rounded-full bg-orange-500/20 blur-3xl"></div>
+              <div class="relative">
+                <div class="flex items-center gap-3">
+                  <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-orange-400 via-orange-500 to-orange-700 flex items-center justify-center text-white shadow-lg shadow-orange-950/50 ring-1 ring-white/20">
+                    <i class="fa-solid fa-fire-flame-curved text-lg"></i>
+                  </div>
+                  <div>
+                    <div class="font-display text-xl font-semibold tracking-tight leading-none">Spice Route</div>
+                    <div class="text-[9.5px] font-bold uppercase tracking-[0.24em] text-orange-300 mt-1.5">Restaurant OS</div>
+                  </div>
+                </div>
+
+                <div class="mt-14">
+                  <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/10 text-[10px] font-bold uppercase tracking-[0.18em] text-orange-200">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${API_ONLINE ? 'Node + SQLite backend' : 'Offline demo mode'}
+                  </span>
+                  <h1 class="font-display text-4xl xl:text-[42px] font-semibold leading-[1.12] mt-5">
+                    Every table, ticket<br/>and bill —<br/><span class="text-orange-400">in one place.</span>
+                  </h1>
+                  <p class="text-sm text-stone-300/90 mt-4 max-w-sm leading-relaxed">
+                    Sign in to run POS billing, kitchen displays, reservations, inventory and thermal printing for ${esc(rest.name)}.
+                  </p>
+                </div>
+
+                <div class="mt-9 grid grid-cols-1 gap-3.5">
+                  ${features.map(f => `
+                    <div class="flex items-start gap-3">
+                      <span class="w-9 h-9 rounded-xl bg-white/[0.07] border border-white/10 flex items-center justify-center text-orange-300 shrink-0">
+                        <i class="fa-solid ${f.icon} text-xs"></i>
+                      </span>
+                      <div>
+                        <div class="text-xs font-bold text-white">${f.title}</div>
+                        <div class="text-[11px] text-stone-400 mt-0.5">${f.desc}</div>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div class="relative mt-10 pt-6 border-t border-white/10 flex items-end justify-between gap-4">
+                <div class="min-w-0">
+                  <div class="text-[10px] font-bold uppercase tracking-[0.18em] text-stone-500">Active outlet</div>
+                  <div class="text-sm font-bold text-white truncate mt-1">${esc(rest.name)}</div>
+                  <div class="text-[11px] text-stone-400 mt-0.5 truncate">${esc(rest.city || '')} · GSTIN <span class="font-mono">${esc(rest.gstin || '—')}</span></div>
+                </div>
+                <div class="text-right shrink-0">
+                  <div class="text-[10px] text-stone-500">${esc(todayLabel)}</div>
+                  <div class="text-[10px] text-emerald-400 font-semibold mt-1"><i class="fa-solid fa-lock text-[9px] mr-1"></i>Encrypted session</div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Login Form Panel -->
+            <section class="lg:col-span-7 bg-[#FFFBF6] p-6 sm:p-10 xl:p-14 flex flex-col justify-center relative">
+              <div class="lg:hidden flex items-center justify-between gap-3 mb-8">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-orange-400 to-orange-700 flex items-center justify-center text-white shadow-md">
+                    <i class="fa-solid fa-fire-flame-curved"></i>
+                  </div>
+                  <div>
+                    <div class="font-display text-base font-semibold text-stone-900 leading-none">Spice Route</div>
+                    <div class="text-[8.5px] font-bold uppercase tracking-[0.2em] text-orange-600 mt-1">Restaurant OS</div>
+                  </div>
+                </div>
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold ${API_ONLINE ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}">
+                  <span class="w-1.5 h-1.5 rounded-full ${API_ONLINE ? 'bg-emerald-500' : 'bg-amber-500'}"></span>${API_ONLINE ? 'Online' : 'Offline demo'}
+                </span>
+              </div>
+
+              <div class="max-w-md w-full mx-auto lg:mx-0">
+                <div class="flex items-center justify-between gap-3">
+                  <div>
+                    <div class="text-[10px] font-bold uppercase tracking-[0.2em] text-orange-600">Staff access</div>
+                    <h2 class="font-display text-3xl sm:text-[34px] font-semibold text-stone-900 leading-tight mt-2">Welcome back</h2>
+                    <p class="text-xs sm:text-sm text-stone-500 mt-1.5">Sign in with your staff email (or ID) and PIN to open the workspace.</p>
+                  </div>
+                  <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>Secure login
+                  </span>
+                </div>
+
+                <form onsubmit="handleStaffLogin(event)" id="login-form" class="mt-7 space-y-4" novalidate>
+                  <div id="login-error" class="hidden items-start gap-2.5 p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium" role="alert">
+                    <i class="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
+                    <span id="login-error-text"></span>
+                  </div>
+
+                  <div>
+                    <label for="login-identifier" class="block text-xs font-bold text-stone-700 mb-1.5">Email or staff ID</label>
+                    <div class="relative">
+                      <i class="fa-regular fa-envelope absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 text-xs"></i>
+                      <input id="login-identifier" name="identifier" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="owner@spiceroute.in" oninput="clearLoginError()" class="login-input pl-10" />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                      <label for="login-pin" class="block text-xs font-bold text-stone-700">PIN / Password</label>
+                      <span class="text-[10px] text-stone-400">4–8 digit staff PIN</span>
+                    </div>
+                    <div class="relative">
+                      <i class="fa-solid fa-lock absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 text-xs"></i>
+                      <input id="login-pin" name="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="16" placeholder="Enter your PIN" oninput="clearLoginError()" class="login-input pl-10 pr-12 tracking-[0.2em]" />
+                      <button type="button" onclick="toggleLoginPinVisibility(this)" aria-label="Show PIN" class="absolute right-2.5 top-1/2 -translate-y-1/2 p-2 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-100 transition">
+                        <i class="fa-regular fa-eye"></i>
+                      </button>
+                    </div>
+                  </div>
+
+                  <button type="submit" id="login-submit" class="login-submit w-full py-3.5 rounded-2xl text-white text-sm font-bold inline-flex items-center justify-center gap-2 mt-1">
+                    <span id="login-submit-label" class="inline-flex items-center gap-2"><i class="fa-solid fa-arrow-right-to-bracket"></i> Sign in to workspace</span>
+                  </button>
+
+                  <div class="flex items-start gap-2 text-[10.5px] text-stone-500 leading-relaxed pt-1">
+                    <i class="fa-solid fa-shield-halved text-emerald-600 mt-0.5"></i>
+                    <span>${API_ONLINE ? 'Sessions are verified by the Node.js backend and stored in SQLite. Your PIN is never returned to the browser after sign-in.' : 'Backend offline: this static preview verifies demo PINs in the browser using local storage.'}</span>
+                  </div>
+                </form>
+
+                ${accounts.length ? `
+                  <div class="mt-7">
+                    <div class="flex items-center gap-3 text-[10px] font-bold uppercase tracking-[0.16em] text-stone-400">
+                      <span class="h-px flex-1 bg-stone-200"></span>Demo staff accounts<span class="h-px flex-1 bg-stone-200"></span>
+                    </div>
+                    <div class="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      ${accounts.map(a => {
+                        const roleLabel = ROLE_PERMS[a.role]?.label || a.role;
+                        const initials = String(a.name || '').replace(/\s*\(.*\)/, '').split(' ').filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase();
+                        const pinHint = a.pin || DEMO_STAFF_PINS[a.id] || '';
+                        return `
+                          <button type="button" onclick="fillLoginDemo('${esc(a.id)}')" class="login-demo-btn text-left p-3 rounded-2xl border border-stone-200 bg-white/80" title="Autofill ${esc(a.email || a.id)}">
+                            <div class="flex items-center gap-2">
+                              <span class="w-7 h-7 rounded-full bg-orange-100 text-orange-700 font-bold text-[10px] flex items-center justify-center shrink-0">${esc(initials || 'SR')}</span>
+                              <div class="min-w-0">
+                                <div class="text-[11px] font-bold text-stone-900 truncate">${esc(roleLabel)}</div>
+                                <div class="text-[9.5px] text-stone-500 truncate">${esc(a.email || localAccountIdentifier(a))}</div>
+                              </div>
+                            </div>
+                            <div class="mt-2 flex items-center justify-between text-[9.5px] text-stone-500">
+                              <span class="truncate max-w-[100px]">${esc(String(a.name || '').replace(/\s*\(.*\)/, ''))}</span>
+                              ${pinHint ? `<span class="font-mono font-bold text-orange-700 bg-orange-50 px-1.5 py-0.5 rounded">PIN ${esc(pinHint)}</span>` : ''}
+                            </div>
+                          </button>`;
+                      }).join('')}
+                    </div>
+                    <p class="text-[10.5px] text-stone-500 mt-2.5">Click a demo account to autofill its email and PIN, then press Sign in. Demo PINs: Owner 2468 · Manager 1357 · Staff 1111.</p>
+                  </div>
+                ` : ''}
+
+                <div class="mt-7 pt-5 border-t border-stone-200 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+                  <div class="flex items-center gap-4">
+                    <button type="button" onclick="openPublicBookingSite()" class="font-bold text-orange-700 hover:text-orange-800 inline-flex items-center gap-1.5">
+                      <i class="fa-solid fa-calendar-check"></i> Customer booking site
+                    </button>
+                    <button type="button" onclick="openQrOrderingSite('T-04')" class="font-semibold text-stone-600 hover:text-stone-900 inline-flex items-center gap-1.5">
+                      <i class="fa-solid fa-qrcode"></i> QR menu
+                    </button>
+                  </div>
+                  <span class="text-stone-400">© ${year} ${esc(rest.name)}</span>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      `;
+    }
+
+    async function handleStaffLogin(e) {
+      e.preventDefault();
+      if (loginBusy) return;
+      const fd = new FormData(e.target);
+      const identifier = String(fd.get('identifier') || '').trim();
+      const pin = String(fd.get('pin') || '').trim();
+      if (!identifier) {
+        showLoginError('Enter your staff email address or ID.');
+        const el = document.getElementById('login-identifier'); if (el) el.focus();
+        return;
+      }
+      if (!pin) {
+        showLoginError('Enter your PIN to continue.');
+        const el = document.getElementById('login-pin'); if (el) el.focus();
+        return;
+      }
+      clearLoginError();
+      loginBusy = true;
+      setLoginSubmitBusy(true);
+      try {
+        if (API_ONLINE) {
+          const res = await apiRequest('/api/auth/login', {
+            method: 'POST',
+            body: { identifier, pin, password: pin },
+            skipAuthRedirect: true,
+            noToken: true
+          });
+          if (!res || !res.token || !res.user) throw new Error('Unexpected response from server');
+          setSessionToken(res.token);
+          if (res.state) { STATE = res.state; normalizeState(); }
+          STATE.staffSession = { ...res.user, token: res.token, signedInAt: res.user.signedInAt || Date.now() };
+          STATE.ui.mode = 'ADMIN';
+          if (!canAccessModule(STATE.ui.activeModule)) STATE.ui.activeModule = 'dashboard';
+          await refreshPrintJobs();
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE)); } catch (err) { /* ignore */ }
+          renderApp();
+          showToast(`Welcome back, ${String(res.user.name || '').replace(/\s*\(.*\)/, '')} · ${ROLE_PERMS[res.user.role]?.label || res.user.role} access`);
+        } else {
+          const account = findLocalAccount(identifier);
+          const expectedPin = account ? (account.pin || DEMO_STAFF_PINS[account.id]) : null;
+          if (!account || !expectedPin || String(expectedPin).trim() !== pin) {
+            throw Object.assign(new Error('Incorrect email or PIN'), { status: 401 });
+          }
+          STATE.staffSession = {
+            id: account.id, name: account.name, role: account.role,
+            email: account.email || '', signedInAt: Date.now()
+          };
+          STATE.ui.mode = 'ADMIN';
+          if (!canAccessModule(STATE.ui.activeModule)) STATE.ui.activeModule = 'dashboard';
+          saveState();
+          renderApp();
+          showToast(`Signed in as ${account.name} (${ROLE_PERMS[account.role].label})`);
+        }
+      } catch (err) {
+        const message = err.status === 401
+          ? 'Incorrect email or PIN. Please check your credentials and try again.'
+          : (err.status === 429 ? err.message : (err.message || 'Unable to sign in right now. Please try again.'));
+        showLoginError(message);
+        const pinEl = document.getElementById('login-pin');
+        if (pinEl) { pinEl.focus(); if (pinEl.select) pinEl.select(); }
+      } finally {
+        loginBusy = false;
+        setLoginSubmitBusy(false);
+      }
+    }
+
+    async function logoutStaff() {
+      const token = getSessionToken();
+      if (API_ONLINE && token) {
+        try {
+          await apiRequest('/api/auth/logout', { method: 'POST', body: { token }, skipAuthRedirect: true });
+        } catch (e) { console.warn('Logout request failed:', e.message); }
+      }
+      clearSessionToken();
+      if (saveSyncTimer) { clearTimeout(saveSyncTimer); saveSyncTimer = null; }
+      STATE.staffSession = null;
+      STATE.ui.mode = 'LOGIN';
+      STATE.ui.sidebarOpen = false;
+      STATE.ui.orderSettle = null;
+      closeModal();
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE)); } catch (e) { /* ignore */ }
+      renderApp();
+      showToast('Signed out securely', 'info');
+    }
 
     // Toast Notification Component
     function showToast(message, type = 'success') {
@@ -1143,6 +1635,10 @@
 
     // Navigation & Mode Switchers
     function navigateTo(moduleId) {
+      if (!currentRole()) {
+        openLoginPage();
+        return;
+      }
       if (!canAccessModule(moduleId)) {
         const role = currentRole();
         showToast(`Your ${ROLE_PERMS[role].label} role cannot open this module. Sign in as Owner or Manager.`, 'warning');
@@ -1187,12 +1683,19 @@
       if (h.startsWith('qr/')) {
         const tableId = decodeURIComponent(h.slice(3)) || 'T-04';
         STATE.ui.mode = 'QR_MENU';
-        if (STATE.ui.qrTableId !== tableId) STATE.ui.qrOrderSuccess = null;
+        STATE.ui.qrOrderSuccess = null;
         STATE.ui.qrTableId = tableId;
         return;
       }
+      if (h === 'login') {
+        STATE.ui.mode = 'LOGIN';
+        return;
+      }
       if (h === '' || h === 'admin') {
-        if (STATE.ui.mode === 'PUBLIC_BOOKING' || STATE.ui.mode === 'QR_MENU') STATE.ui.mode = 'ADMIN';
+        if (['PUBLIC_BOOKING', 'QR_MENU', 'LOGIN'].includes(STATE.ui.mode)) {
+          STATE.ui.mode = currentRole() ? 'ADMIN' : 'LOGIN';
+        }
+        if (!currentRole()) STATE.ui.mode = 'LOGIN';
       }
     }
 
@@ -1300,6 +1803,17 @@
         runPublicPostRender();
         return;
       }
+
+      if (!currentRole()) {
+        STATE.ui.mode = 'LOGIN';
+        root.innerHTML = renderLoginPage();
+        setTimeout(() => {
+          const el = document.getElementById('login-identifier');
+          if (el && !el.value) el.focus();
+        }, 40);
+        return;
+      }
+      if (STATE.ui.mode === 'LOGIN') STATE.ui.mode = 'ADMIN';
 
       const rest = getActiveRestaurant();
       const counts = getNavCounts();
@@ -1807,6 +2321,7 @@
       };
       STATE.restaurants.push(newRest);
       STATE.ui.activeRestaurantId = newRest.id;
+      normalizeState();
       saveState();
       closeModal();
       showToast(`Onboarded ${newRest.name} successfully!`);
@@ -2224,7 +2739,7 @@
                 <div class="bg-white rounded-2xl border border-stone-200/90 overflow-hidden shadow-xs hover:shadow-md hover:border-orange-300 transition flex flex-col justify-between group">
                   <div>
                     <div class="relative h-28 bg-stone-100 overflow-hidden">
-                      <img src="${esc(item.image)}" onerror="this.src='https://placehold.co/400x240/EEF2FF/4F46E5?text=${encodeURIComponent(item.name)}'" alt="${esc(item.name)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
+                      <img src="${esc(item.image)}" onerror="this.src='https://placehold.co/400x240/FFF1E6/9A3D0E?text=${encodeURIComponent(item.name)}'" alt="${esc(item.name)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
                       <span class="absolute top-2.5 left-2.5 shadow-xs">${item.isVeg ? '<span class="fssai-veg"></span>' : '<span class="fssai-nonveg"></span>'}</span>
                       <span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-stone-900/75 text-white text-[10px] font-medium backdrop-blur-xs">${esc(item.prepTime)}</span>
                     </div>
@@ -2510,7 +3025,49 @@
       `);
     }
 
+    function updatePosCashChange(total) {
+      const display = document.getElementById('cash-change-display');
+      if (!display) return;
+      const received = Number(STATE.ui.posPayment?.cashReceived || 0);
+      const short = received < total - 0.01;
+      display.textContent = short ? `Short by ${fmtCurrency(total - received)}` : fmtCurrency(received - total);
+      display.classList.toggle('text-rose-600', short);
+      display.classList.toggle('text-orange-700', !short);
+    }
+
+    function setPosCashTender(total, amount) {
+      const val = amount === 'exact' ? Number(total) : Number(amount);
+      if (!STATE.ui.posPayment) STATE.ui.posPayment = {};
+      STATE.ui.posPayment.cashReceived = String(val);
+      const input = document.getElementById('pos-cash-input');
+      if (input) input.value = val.toFixed(2);
+      updatePosCashChange(total);
+    }
+
+    function syncPosSplit(total, changed) {
+      const pp = STATE.ui.posPayment;
+      let cash = Math.max(0, Number(pp.splitCash || 0));
+      let upi = Math.max(0, Number(pp.splitUpi || 0));
+      if (changed === 'cash') {
+        upi = Math.max(0, Number((total - cash).toFixed(2)));
+        pp.splitUpi = String(upi);
+        const uEl = document.getElementById('pos-split-upi');
+        if (uEl) uEl.value = upi.toFixed(2);
+      } else {
+        cash = Math.max(0, Number((total - upi).toFixed(2)));
+        pp.splitCash = String(cash);
+        const cEl = document.getElementById('pos-split-cash');
+        if (cEl) cEl.value = cash.toFixed(2);
+      }
+      const summary = document.getElementById('pos-split-summary');
+      if (summary) {
+        const diff = Number((cash + upi - total).toFixed(2));
+        summary.innerHTML = `Cash ${fmtCurrency(cash)} + UPI ${fmtCurrency(upi)} = <strong>${fmtCurrency(cash + upi)}</strong> · Bill ${fmtCurrency(total)}${Math.abs(diff) > 0.01 ? ` <span class="text-rose-600 font-bold">(${diff > 0 ? 'over' : 'short'} by ${fmtCurrency(Math.abs(diff))})</span>` : ' <span class="text-emerald-600 font-bold">(balanced)</span>'}`;
+      }
+    }
+
     function openPosPaymentModal() {
+      if (!currentRole()) { openLoginPage(); return; }
       if (STATE.ui.pos.cart.length === 0) {
         showToast('Add items to the cart before checkout', 'warning');
         return;
@@ -2518,9 +3075,16 @@
       const rest = getActiveRestaurant();
       const totals = getPosTotals();
       const ps = getPrintSettings(rest);
-      const pp = STATE.ui.posPayment || { mode: 'UPI', cashReceived: '', splitCash: '', splitUpi: '', printBill: ps.autoPrintBill, printKot: ps.autoPrintKot };
+      const pp = STATE.ui.posPayment || (STATE.ui.posPayment = { mode: 'UPI', cashReceived: '', splitCash: '', splitUpi: '', printBill: ps.autoPrintBill, printKot: ps.autoPrintKot });
       if (pp.printBill === undefined) pp.printBill = ps.autoPrintBill;
       if (pp.printKot === undefined) pp.printKot = ps.autoPrintKot;
+      if (pp.mode === 'Cash' && (pp.cashReceived === '' || pp.cashReceived === undefined || pp.cashReceived === null)) {
+        pp.cashReceived = totals.total.toFixed(2);
+      }
+      if (pp.mode === 'Split (UPI + Cash)' && (pp.splitCash === '' || pp.splitCash === undefined || pp.splitCash === null) && (pp.splitUpi === '' || pp.splitUpi === undefined || pp.splitUpi === null)) {
+        pp.splitCash = '0';
+        pp.splitUpi = totals.total.toFixed(2);
+      }
       const methods = [
         { mode: 'UPI', label: 'UPI / QR Scan', icon: 'fa-qrcode', desc: 'GPay · PhonePe · Paytm' },
         { mode: 'Cash', label: 'Cash Tender', icon: 'fa-money-bill-wave', desc: 'Instant drawer settle' },
@@ -2564,17 +3128,33 @@
               </div>
             </div>
 
-            ${pp.mode === 'Cash' ? `
-              <div class="grid grid-cols-2 gap-3 p-3.5 rounded-2xl bg-stone-50 border border-stone-200">
-                <div>
-                  <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Received</label>
-                  <input name="cashReceived" type="number" step="0.01" min="${totals.total}" value="${esc(pp.cashReceived || '')}" placeholder="${totals.total.toFixed(2)}" oninput="STATE.ui.posPayment.cashReceived=this.value" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+            ${pp.mode === 'Cash' ? (() => {
+              const cashVal = Number(pp.cashReceived !== '' && pp.cashReceived !== undefined && pp.cashReceived !== null ? pp.cashReceived : totals.total);
+              const short = cashVal < totals.total - 0.01;
+              return `
+              <div class="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Received</label>
+                    <div class="relative">
+                      <span class="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400 text-xs font-bold">₹</span>
+                      <input id="pos-cash-input" name="cashReceived" type="number" step="0.01" min="0" value="${esc(pp.cashReceived !== '' && pp.cashReceived !== undefined && pp.cashReceived !== null ? pp.cashReceived : totals.total.toFixed(2))}" placeholder="${totals.total.toFixed(2)}" oninput="STATE.ui.posPayment.cashReceived=this.value; updatePosCashChange(${totals.total});" class="w-full pl-7 pr-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Change Due</label>
+                    <div id="cash-change-display" class="px-3 py-2 rounded-xl bg-white border border-stone-200 text-sm font-bold ${short ? 'text-rose-600' : 'text-orange-700'}">${short ? 'Short by ' + fmtCurrency(totals.total - cashVal) : fmtCurrency(cashVal - totals.total)}</div>
+                  </div>
                 </div>
                 <div>
-                  <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Change Due</label>
-                  <div id="cash-change-display" class="px-3 py-2 rounded-xl bg-white border border-stone-200 text-sm font-bold text-orange-700">${fmtCurrency(Math.max(0, Number(pp.cashReceived || totals.total) - totals.total))}</div>
+                  <div class="text-[10px] font-bold uppercase text-stone-400 mb-1.5">Quick Tender</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button type="button" onclick="setPosCashTender(${totals.total}, 'exact')" class="tender-chip px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-stone-700">Exact ${fmtCurrency(totals.total)}</button>
+                    ${[100, 200, 500, 1000, 2000].map(amt => `<button type="button" onclick="setPosCashTender(${totals.total}, ${amt})" class="tender-chip px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-stone-700">₹${amt}</button>`).join('')}
+                  </div>
                 </div>
-              </div>` : ''}
+              </div>`;
+            })() : ''}
 
             ${pp.mode === 'UPI' ? `
               <div class="p-3.5 rounded-2xl bg-orange-50/70 border border-orange-200/80 flex items-center gap-3">
@@ -2586,30 +3166,32 @@
               </div>` : ''}
 
             ${pp.mode === 'Split (UPI + Cash)' ? `
-              <div class="grid grid-cols-2 gap-3 p-3.5 rounded-2xl bg-stone-50 border border-stone-200">
-                <div>
-                  <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Part (₹)</label>
-                  <input name="splitCash" type="number" step="0.01" min="0" value="${esc(pp.splitCash || '')}" placeholder="0" oninput="STATE.ui.posPayment.splitCash=this.value" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+              <div class="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Part (₹)</label>
+                    <input id="pos-split-cash" name="splitCash" type="number" step="0.01" min="0" value="${esc(pp.splitCash ?? '')}" placeholder="0" oninput="STATE.ui.posPayment.splitCash=this.value; syncPosSplit(${totals.total}, 'cash');" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">UPI Part (₹)</label>
+                    <input id="pos-split-upi" name="splitUpi" type="number" step="0.01" min="0" value="${esc(pp.splitUpi ?? '')}" placeholder="${totals.total.toFixed(2)}" oninput="STATE.ui.posPayment.splitUpi=this.value; syncPosSplit(${totals.total}, 'upi');" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                  </div>
                 </div>
-                <div>
-                  <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">UPI Part (₹)</label>
-                  <input name="splitUpi" type="number" step="0.01" min="0" value="${esc((pp.splitUpi || ''))}" placeholder="${totals.total.toFixed(2)}" oninput="STATE.ui.posPayment.splitUpi=this.value" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
-                </div>
-                <p class="col-span-2 text-[10.5px] text-stone-500">Payable total is ${fmtCurrency(totals.total)}. Split details are printed on the bill.</p>
+                <div id="pos-split-summary" class="text-[10.5px] text-stone-500">Cash ${fmtCurrency(Number(pp.splitCash || 0))} + UPI ${fmtCurrency(Number(pp.splitUpi || 0))} = <strong>${fmtCurrency(Number(pp.splitCash || 0) + Number(pp.splitUpi || 0))}</strong> · Bill ${fmtCurrency(totals.total)}</div>
               </div>` : ''}
 
             <div>
               <label class="block text-[10px] font-bold uppercase tracking-wider text-stone-500 mb-2">Print Options · ${esc(ps.printerName || 'POS Printer')} (${esc(ps.paperWidth)})</label>
               <div class="grid grid-cols-2 gap-2.5">
                 <label class="flex items-center gap-2.5 p-3 rounded-xl border border-stone-200 bg-white cursor-pointer hover:border-orange-300">
-                  <input type="checkbox" name="printBill" ${pp.printBill !== false ? 'checked' : ''} class="accent-orange-600 w-4 h-4" />
+                  <input type="checkbox" name="printBill" ${pp.printBill !== false ? 'checked' : ''} onchange="STATE.ui.posPayment.printBill=this.checked" class="accent-orange-600 w-4 h-4" />
                   <span>
                     <span class="block text-xs font-bold text-stone-900">Print GST Bill</span>
                     <span class="block text-[10px] text-stone-500">Thermal tax invoice</span>
                   </span>
                 </label>
                 <label class="flex items-center gap-2.5 p-3 rounded-xl border border-stone-200 bg-white cursor-pointer hover:border-orange-300">
-                  <input type="checkbox" name="printKot" ${pp.printKot !== false ? 'checked' : ''} class="accent-orange-600 w-4 h-4" />
+                  <input type="checkbox" name="printKot" ${pp.printKot !== false ? 'checked' : ''} onchange="STATE.ui.posPayment.printKot=this.checked" class="accent-orange-600 w-4 h-4" />
                   <span>
                     <span class="block text-xs font-bold text-stone-900">Print KOT</span>
                     <span class="block text-[10px] text-stone-500">Kitchen order ticket</span>
@@ -2622,7 +3204,7 @@
             <button type="button" onclick="closeModal(); placePosOrder('Pending', 'Unpaid', true, false, { bill: false, kot: true });" class="text-xs font-semibold text-stone-600 hover:text-orange-700">Save Pending · KOT only</button>
             <div class="flex items-center gap-2 w-full sm:w-auto">
               <button type="button" onclick="closeModal()" class="flex-1 sm:flex-none px-4 py-2.5 rounded-xl border border-stone-200 bg-white text-xs font-semibold text-stone-700 hover:bg-stone-50">Cancel</button>
-              <button type="submit" class="flex-1 sm:flex-none px-5 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-lg shadow-orange-600/20 inline-flex items-center justify-center gap-2">
+              <button type="submit" id="pos-settle-submit" class="flex-1 sm:flex-none px-5 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-70 disabled:cursor-wait text-white text-xs font-bold shadow-lg shadow-orange-600/20 inline-flex items-center justify-center gap-2">
                 <i class="fa-solid fa-print"></i> Settle · ${fmtCurrency(totals.total)}
               </button>
             </div>
@@ -2631,8 +3213,12 @@
       `, 'max-w-2xl');
     }
 
-    function handlePosCheckout(e) {
+    let posCheckoutBusy = false;
+
+    async function handlePosCheckout(e) {
       e.preventDefault();
+      if (posCheckoutBusy) return;
+      if (!currentRole()) { openLoginPage(); return; }
       const fd = new FormData(e.target);
       const totals = getPosTotals();
       const pp = STATE.ui.posPayment || {};
@@ -2643,32 +3229,54 @@
       let methodLabel = mode;
       if (mode === 'Cash') {
         const received = Number(fd.get('cashReceived') || totals.total);
-        if (received < totals.total - 0.01) { showToast('Cash received is less than the payable amount', 'warning'); return; }
-        extras.cashReceived = received;
+        if (!Number.isFinite(received) || received < totals.total - 0.01) {
+          showToast('Cash received is less than the payable amount', 'warning');
+          return;
+        }
+        extras.cashReceived = Number(received.toFixed(2));
         extras.changeDue = Number((received - totals.total).toFixed(2));
       }
       if (mode === 'Split (UPI + Cash)') {
         const cashPart = Number(fd.get('splitCash') || 0);
-        const upiPart = Number(fd.get('splitUpi') || Math.max(0, totals.total - cashPart));
-        if (Math.abs((cashPart + upiPart) - totals.total) > 1) {
+        const upiPart = Number(fd.get('splitUpi') || 0);
+        if (!Number.isFinite(cashPart) || !Number.isFinite(upiPart) || cashPart < 0 || upiPart < 0 || Math.abs((cashPart + upiPart) - totals.total) > 0.01) {
           showToast('Split amounts should add up to the payable total', 'warning');
           return;
         }
+        extras.splitCash = Number(cashPart.toFixed(2));
+        extras.splitUpi = Number(upiPart.toFixed(2));
         extras.splitPayment = `Cash ${fmtCurrency(cashPart)} + UPI ${fmtCurrency(upiPart)}`;
         methodLabel = 'Split (UPI + Cash)';
       }
       STATE.ui.posPayment.printBill = printBill;
       STATE.ui.posPayment.printKot = printKot;
-      closeModal();
-      placePosOrder('Paid', methodLabel, true, true, extras);
+      const submitBtn = document.getElementById('pos-settle-submit');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Processing payment...';
+      }
+      try {
+        await placePosOrder('Paid', methodLabel, true, true, extras);
+      } catch (err) {
+        console.error(err);
+        showToast(err.message || 'Checkout failed. Please try again.', 'error');
+      } finally {
+        if (submitBtn && document.body.contains(submitBtn)) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = `<i class="fa-solid fa-print"></i> Settle · ${fmtCurrency(totals.total)}`;
+        }
+      }
     }
 
     async function placePosOrder(paymentStatus = 'Pending', paymentMethod = 'Unpaid', generateKot = true, printReceipt = false, extras = {}) {
+      if (posCheckoutBusy) return;
+      if (!currentRole()) { openLoginPage(); return; }
       const pos = STATE.ui.pos;
       if (pos.cart.length === 0) {
         showToast('Cart is empty!', 'warning');
         return;
       }
+      posCheckoutBusy = true;
       const rest = getActiveRestaurant();
       const totals = getPosTotals();
       const ps = getPrintSettings(rest);
@@ -2699,93 +3307,118 @@
         paymentMethod,
         cashReceived: extras.cashReceived,
         changeDue: extras.changeDue,
+        splitCash: extras.splitCash,
+        splitUpi: extras.splitUpi,
         splitPayment: extras.splitPayment || '',
         discountType: pos.discountType,
         discountValue: pos.discountValue,
         items: draftItems
       };
+      const checkoutSignature = JSON.stringify({ draft, printBill, printKot });
+      if (!pos.pendingCheckout || pos.pendingCheckout.signature !== checkoutSignature) {
+        pos.pendingCheckout = { id: uid('CHK'), signature: checkoutSignature };
+      }
+      const clientRequestId = pos.pendingCheckout.id;
 
-      let newOrder = null;
-      let jobs = [];
-      let createdState = null;
+      try {
+        let newOrder = null;
+        let jobs = [];
+        let createdState = null;
 
-      if (API_ONLINE) {
-        try {
-          await pushStateNow();
-          const res = await apiRequest('/api/orders', {
-            method: 'POST',
-            body: { restaurantId: rest.id, draft, print: { bill: printBill, kot: printKot } }
+        if (API_ONLINE) {
+          try {
+            await pushStateNow();
+            const res = await apiRequest('/api/orders', {
+              method: 'POST',
+              body: { restaurantId: rest.id, clientRequestId, draft, print: { bill: printBill, kot: printKot } }
+            });
+            newOrder = res.order;
+            jobs = res.jobs || [];
+            createdState = res.state;
+          } catch (err) {
+            if (err.status === 401) return;
+            if (err.status && err.status >= 400 && err.status < 500) {
+              showToast(err.message || 'Order could not be saved', 'error');
+              return;
+            }
+            console.warn('Server order failed, falling back to local bill:', err.message);
+            showToast('Backend unavailable — creating bill locally', 'warning');
+          }
+        }
+
+        if (!newOrder) {
+          const orderId = `ORD-${Math.floor(5025 + Math.random() * 4900)}`;
+          const invoiceNo = `INV-${new Date().getFullYear()}-${Math.floor(1050 + Math.random() * 8900)}`;
+          newOrder = {
+            id: orderId,
+            invoiceNo,
+            kotNo: `KOT-${orderId.split('-')[1]}`,
+            restaurantId: rest.id,
+            type: pos.orderType,
+            source: 'POS',
+            tableId: table ? table.id : null,
+            tableName: table ? table.name : (pos.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'),
+            customerName: draft.customerName,
+            customerPhone: draft.customerPhone,
+            status: 'NEW',
+            paymentStatus,
+            paymentMethod,
+            cashReceived: extras.cashReceived,
+            changeDue: extras.changeDue,
+            splitPayment: extras.splitPayment || '',
+            createdAt: Date.now(),
+            date: todayStr(),
+            time: nowTimeStr(),
+            items: draftItems,
+            subtotal: totals.subtotal,
+            discount: totals.discount,
+            taxable: totals.taxable,
+            cgst: Number(totals.cgst.toFixed(2)),
+            sgst: Number(totals.sgst.toFixed(2)),
+            total: Number(totals.total.toFixed(2)),
+            stockDeducted: false
+          };
+          STATE.orders.unshift(newOrder);
+          if (table) { table.status = 'Occupied'; table.orderId = newOrder.id; }
+          if (customer && paymentStatus === 'Paid') {
+            customer.visits += 1;
+            customer.totalSpend += newOrder.total;
+            customer.points += Math.floor(newOrder.total / 20);
+            customer.lastVisit = todayStr();
+          }
+          addNotification(`New POS Order ${newOrder.id}`, `${newOrder.tableName} • ${newOrder.items.length} items (${fmtCurrency(newOrder.total)}) sent to KDS`, 'order');
+          if (printBill) jobs.push(await enqueuePrintJob('BILL', newOrder, rest));
+          if (printKot) jobs.push(await enqueuePrintJob('KOT', newOrder, rest));
+        } else if (createdState) {
+          ['orders', 'tables', 'customers', 'notifications', 'menu', 'inventory', 'stockLogs'].forEach(k => {
+            if (createdState[k] !== undefined) STATE[k] = createdState[k];
           });
-          newOrder = res.order;
-          jobs = res.jobs || [];
-          createdState = res.state;
-        } catch (err) {
-          console.warn('Server order failed, falling back to local bill:', err.message);
-          showToast('Backend unavailable — creating bill locally', 'warning');
+          if (jobs.length) STATE.printJobs = [...jobs, ...(STATE.printJobs || []).filter(j => !jobs.some(nj => nj.id === j.id))].slice(0, 100);
+        } else if (jobs.length) {
+          STATE.printJobs = [...jobs, ...(STATE.printJobs || []).filter(j => !jobs.some(nj => nj.id === j.id))].slice(0, 100);
         }
-      }
 
-      if (!newOrder) {
-        const orderId = `ORD-${Math.floor(5025 + Math.random() * 4900)}`;
-        const invoiceNo = `INV-${new Date().getFullYear()}-${Math.floor(1050 + Math.random() * 8900)}`;
-        newOrder = {
-          id: orderId,
-          invoiceNo,
-          kotNo: `KOT-${orderId.split('-')[1]}`,
-          restaurantId: rest.id,
-          type: pos.orderType,
-          source: 'POS',
-          tableId: table ? table.id : null,
-          tableName: table ? table.name : (pos.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'),
-          customerName: draft.customerName,
-          customerPhone: draft.customerPhone,
-          status: 'NEW',
-          paymentStatus,
-          paymentMethod,
-          cashReceived: extras.cashReceived,
-          changeDue: extras.changeDue,
-          splitPayment: extras.splitPayment || '',
-          createdAt: Date.now(),
-          date: todayStr(),
-          time: nowTimeStr(),
-          items: draftItems,
-          subtotal: totals.subtotal,
-          discount: totals.discount,
-          taxable: totals.taxable,
-          cgst: Number(totals.cgst.toFixed(2)),
-          sgst: Number(totals.sgst.toFixed(2)),
-          total: Number(totals.total.toFixed(2)),
-          stockDeducted: false
-        };
-        STATE.orders.unshift(newOrder);
-        if (table) { table.status = 'Occupied'; table.orderId = newOrder.id; }
-        if (customer && paymentStatus === 'Paid') {
-          customer.visits += 1;
-          customer.totalSpend += newOrder.total;
-          customer.points += Math.floor(newOrder.total / 20);
-          customer.lastVisit = todayStr();
+        // Reset cart and pending checkout token after the order is committed.
+        pos.cart = [];
+        pos.discountValue = 0;
+        pos.pendingCheckout = null;
+        if (STATE.ui.posPayment) {
+          STATE.ui.posPayment.cashReceived = '';
+          STATE.ui.posPayment.splitCash = '';
+          STATE.ui.posPayment.splitUpi = '';
         }
-        addNotification(`New POS Order ${newOrder.id}`, `${newOrder.tableName} • ${newOrder.items.length} items (${fmtCurrency(newOrder.total)}) sent to KDS`, 'order');
-        if (printBill) jobs.push(await enqueuePrintJob('BILL', newOrder, rest));
-        if (printKot) jobs.push(await enqueuePrintJob('KOT', newOrder, rest));
-      } else if (createdState) {
-        ['orders', 'tables', 'customers', 'notifications', 'menu', 'inventory', 'stockLogs'].forEach(k => {
-          if (createdState[k] !== undefined) STATE[k] = createdState[k];
-        });
-        if (jobs.length) STATE.printJobs = [...jobs, ...(STATE.printJobs || []).filter(j => !jobs.some(nj => nj.id === j.id))].slice(0, 100);
-      }
-
-      // Reset cart
-      pos.cart = [];
-      pos.discountValue = 0;
-      saveState();
-      showToast(`Order ${newOrder.id} settled · ${fmtCurrency(newOrder.total)}`);
-      renderApp();
-
-      if (jobs.length) {
-        await dispatchBrowserFallback(jobs);
-        if (API_ONLINE) await refreshPrintJobs();
+        saveState();
+        closeModal();
+        showToast(`Order ${newOrder.id} ${paymentStatus === 'Paid' ? 'settled' : 'sent to kitchen'} · ${fmtCurrency(newOrder.total)}`);
         renderApp();
+
+        if (jobs.length) {
+          await dispatchBrowserFallback(jobs);
+          if (API_ONLINE) await refreshPrintJobs();
+          renderApp();
+        }
+      } finally {
+        posCheckoutBusy = false;
       }
     }
 
@@ -2979,7 +3612,7 @@
     async function markPrintJobPrinted(jobId) {
       const local = (STATE.printJobs || []).find(j => j.id === jobId);
       if (local) { local.status = 'printed'; local.printedAt = new Date().toISOString(); }
-      if (API_ONLINE) {
+      if (API_ONLINE && getSessionToken()) {
         try {
           const res = await apiRequest(`/api/print-jobs/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { status: 'printed' } });
           if (res && res.job) {
@@ -2995,7 +3628,7 @@
       const rest = restArg || getActiveRestaurant();
       const payload = buildPrintPayload(order, rest, type);
       let job = null;
-      if (API_ONLINE) {
+      if (API_ONLINE && getSessionToken()) {
         try {
           const res = await apiRequest('/api/print-jobs', {
             method: 'POST',
@@ -3425,7 +4058,8 @@
                           <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${getStatusBadgeClass(o.status)}">${esc(o.status)}</span>
                         </td>
                         <td class="py-3.5 px-4 text-right whitespace-nowrap space-x-1.5">
-                          ${nextStatus ? `<button onclick="advanceOrderStatus('${o.id}', '${nextStatus}')" class="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold">→ ${nextStatus}</button>` : ''}
+                          ${nextStatus ? `<button onclick="advanceOrderStatus('${o.id}', '${nextStatus}')" class="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold">${nextStatus === 'COMPLETED' && o.paymentStatus !== 'Paid' ? 'Settle & Close' : '→ ' + nextStatus}</button>` : ''}
+                          ${o.paymentStatus !== 'Paid' && o.status !== 'CANCELLED' && nextStatus !== 'COMPLETED' ? `<button onclick="openOrderSettleModal('${o.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"><i class="fa-solid fa-indian-rupee-sign mr-1 text-[10px]"></i>Settle</button>` : ''}
                           <button onclick="openOrderDetailModal('${o.id}')" class="px-2.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-semibold">Details</button>
                           <button onclick="printThermalReceipt('${o.id}')" title="Print GST Bill" class="px-2.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs"><i class="fa-solid fa-print"></i></button>
                           <button onclick="printKotForOrder('${o.id}')" title="Print KOT" class="px-2.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs"><i class="fa-solid fa-fire-burner"></i></button>
@@ -3442,8 +4076,18 @@
     }
 
     function advanceOrderStatus(orderId, newStatus) {
+      if (!currentRole()) { openLoginPage(); return; }
       const order = STATE.orders.find(o => o.id === orderId);
       if (!order) return;
+      if (order.status === 'CANCELLED') {
+        showToast('Cancelled orders cannot change status.', 'warning');
+        return;
+      }
+      if (newStatus === 'COMPLETED' && order.paymentStatus !== 'Paid') {
+        openOrderSettleModal(orderId);
+        return;
+      }
+      if (newStatus === 'CANCELLED' && !requireAction('canRefund', 'Only Owner or Manager can cancel orders.')) return;
       order.status = newStatus;
 
       if (newStatus === 'COMPLETED') {
@@ -3454,10 +4098,6 @@
             tbl.status = 'Cleaning';
             tbl.orderId = null;
           }
-        }
-        if (order.paymentStatus === 'Pending') {
-          order.paymentStatus = 'Paid';
-          order.paymentMethod = 'UPI';
         }
       }
 
@@ -3473,6 +4113,7 @@
 
       saveState();
       showToast(`Order ${order.id} updated to ${newStatus}`);
+      closeModal();
       renderApp();
     }
 
@@ -3495,7 +4136,7 @@
                   <span class="font-bold text-stone-900">${i.qty}x ${esc(i.name)}</span>
                   <div class="text-stone-500">${esc(i.variant || 'Standard')} ${i.note ? `• Note: ${esc(i.note)}` : ''}</div>
                 </div>
-                <span class="font-bold text-stone-900">${fmtCurrency(i.price * i.qty)}</span>
+                <span class="font-bold text-stone-900">${fmtCurrency((Number(i.price) + (i.addons || []).reduce((a, b) => a + Number(b.price || 0), 0)) * i.qty)}</span>
               </div>
             `).join('')}
           </div>
@@ -3505,11 +4146,12 @@
             <div class="flex justify-between font-extrabold text-sm text-stone-900 pt-1"><span>Grand Total</span><span>${fmtCurrency(o.total)}</span></div>
           </div>
           <div class="flex flex-wrap justify-between gap-2 mt-5 pt-4 border-t border-stone-100">
-            <div class="space-x-2">
+            <div class="flex flex-wrap gap-2">
               ${o.status !== 'CANCELLED' && o.status !== 'COMPLETED' ? `<button onclick="advanceOrderStatus('${o.id}', 'CANCELLED'); closeModal();" class="px-3 py-2 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-bold">Cancel Order</button>` : ''}
-              ${o.paymentStatus === 'Paid' ? `<button onclick="simulateOrderRefund('${o.id}')" class="px-3 py-2 rounded-xl bg-purple-50 text-purple-700 hover:bg-purple-100 text-xs font-bold">Simulate Refund</button>` : ''}
+              ${o.paymentStatus === 'Paid' && o.status !== 'CANCELLED' ? `<button onclick="simulateOrderRefund('${o.id}')" class="px-3 py-2 rounded-xl bg-purple-50 text-purple-700 hover:bg-purple-100 text-xs font-bold">Refund Order</button>` : ''}
             </div>
-            <div class="space-x-2">
+            <div class="flex flex-wrap gap-2">
+              ${o.paymentStatus !== 'Paid' && o.status !== 'CANCELLED' ? `<button onclick="closeModal(); openOrderSettleModal('${o.id}')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"><i class="fa-solid fa-indian-rupee-sign mr-1"></i> Settle Order</button>` : ''}
               <button onclick="printKotForOrder('${o.id}')" class="px-3.5 py-2 rounded-xl border border-stone-200 hover:bg-stone-50 text-stone-700 text-xs font-bold"><i class="fa-solid fa-fire-burner mr-1"></i> Print KOT</button>
               <button onclick="printThermalReceipt('${o.id}')" class="px-3.5 py-2 rounded-xl bg-stone-900 text-white text-xs font-bold"><i class="fa-solid fa-print mr-1"></i> Print GST Bill</button>
               <button onclick="closeModal()" class="px-3.5 py-2 rounded-xl border border-stone-200 text-xs font-semibold">Close</button>
@@ -3520,14 +4162,328 @@
     }
 
     function simulateOrderRefund(orderId) {
+      if (!requireAction('canRefund', 'Only Owner or Manager can process refunds.')) return;
       const o = STATE.orders.find(x => x.id === orderId);
       if (!o) return;
+      if (!confirm(`Refund ${fmtCurrency(o.total)} for order ${o.id}?`)) return;
       o.paymentStatus = 'Refunded';
       o.status = 'CANCELLED';
+      if (o.tableId) {
+        const tbl = (STATE.tables || []).find(t => t.id === o.tableId);
+        if (tbl && tbl.orderId === o.id) { tbl.status = 'Available'; tbl.orderId = null; }
+      }
       saveState();
       closeModal();
       showToast(`Refund of ${fmtCurrency(o.total)} processed for ${o.id}`, 'info');
       renderApp();
+    }
+
+    // --- Settle an existing pending order (Orders, KDS, Tables) ---
+    let orderSettleBusy = false;
+
+    function getOrderSettleState(orderId) {
+      let s = STATE.ui.orderSettle;
+      if (!s || s.orderId !== orderId) {
+        s = STATE.ui.orderSettle = { orderId, mode: 'UPI', cashReceived: '', splitCash: '', splitUpi: '', printBill: getPrintSettings(getActiveRestaurant()).autoPrintBill };
+      }
+      return s;
+    }
+
+    function setOrderSettleMode(orderId, mode) {
+      const order = STATE.orders.find(x => x.id === orderId);
+      if (!order) return;
+      const total = Number(order.total || 0);
+      const s = getOrderSettleState(orderId);
+      s.mode = mode;
+      if (mode === 'Cash' && (s.cashReceived === '' || s.cashReceived === undefined || s.cashReceived === null)) s.cashReceived = total.toFixed(2);
+      if (mode === 'Split (UPI + Cash)' && (s.splitCash === '' || s.splitCash === undefined || s.splitCash === null) && (s.splitUpi === '' || s.splitUpi === undefined || s.splitUpi === null)) {
+        s.splitCash = '0';
+        s.splitUpi = total.toFixed(2);
+      }
+      openOrderSettleModal(orderId);
+    }
+
+    function updateOrderSettleCash(total) {
+      const display = document.getElementById('settle-cash-change');
+      if (!display) return;
+      const received = Number(STATE.ui.orderSettle?.cashReceived || 0);
+      const short = received < total - 0.01;
+      display.textContent = short ? `Short by ${fmtCurrency(total - received)}` : fmtCurrency(received - total);
+      display.classList.toggle('text-rose-600', short);
+      display.classList.toggle('text-orange-700', !short);
+    }
+
+    function setOrderSettleCash(total, amount) {
+      const val = amount === 'exact' ? Number(total) : Number(amount);
+      const s = STATE.ui.orderSettle;
+      if (!s) return;
+      s.cashReceived = String(val);
+      const input = document.getElementById('settle-cash-input');
+      if (input) input.value = val.toFixed(2);
+      updateOrderSettleCash(total);
+    }
+
+    function syncOrderSettleSplit(total, changed) {
+      const s = STATE.ui.orderSettle;
+      if (!s) return;
+      let cash = Math.max(0, Number(s.splitCash || 0));
+      let upi = Math.max(0, Number(s.splitUpi || 0));
+      if (changed === 'cash') {
+        upi = Math.max(0, Number((total - cash).toFixed(2)));
+        s.splitUpi = String(upi);
+        const uEl = document.getElementById('settle-split-upi');
+        if (uEl) uEl.value = upi.toFixed(2);
+      } else {
+        cash = Math.max(0, Number((total - upi).toFixed(2)));
+        s.splitCash = String(cash);
+        const cEl = document.getElementById('settle-split-cash');
+        if (cEl) cEl.value = cash.toFixed(2);
+      }
+      const summary = document.getElementById('settle-split-summary');
+      if (summary) {
+        const diff = Number((cash + upi - total).toFixed(2));
+        summary.innerHTML = `Cash ${fmtCurrency(cash)} + UPI ${fmtCurrency(upi)} = <strong>${fmtCurrency(cash + upi)}</strong> · Bill ${fmtCurrency(total)}${Math.abs(diff) > 0.01 ? ` <span class="text-rose-600 font-bold">(${diff > 0 ? 'over' : 'short'} by ${fmtCurrency(Math.abs(diff))})</span>` : ' <span class="text-emerald-600 font-bold">(balanced)</span>'}`;
+      }
+    }
+
+    function openOrderSettleModal(orderId) {
+      const o = STATE.orders.find(x => x.id === orderId);
+      if (!o) return;
+      if (o.paymentStatus === 'Paid') { showToast('This order is already paid.', 'info'); return; }
+      if (o.status === 'CANCELLED') { showToast('Cancelled orders cannot be settled.', 'warning'); return; }
+      const total = Number(o.total || 0);
+      const s = getOrderSettleState(orderId);
+      if (s.mode === 'Cash' && (s.cashReceived === '' || s.cashReceived === undefined || s.cashReceived === null)) s.cashReceived = total.toFixed(2);
+      if (s.mode === 'Split (UPI + Cash)' && (s.splitCash === '' || s.splitCash === undefined || s.splitCash === null) && (s.splitUpi === '' || s.splitUpi === undefined || s.splitUpi === null)) {
+        s.splitCash = '0';
+        s.splitUpi = total.toFixed(2);
+      }
+      const rest = getActiveRestaurant();
+      const methods = [
+        { mode: 'UPI', label: 'UPI / QR Scan', icon: 'fa-qrcode', desc: 'GPay · PhonePe · Paytm' },
+        { mode: 'Cash', label: 'Cash Tender', icon: 'fa-money-bill-wave', desc: 'Drawer settle with change' },
+        { mode: 'Card', label: 'Card / EDC', icon: 'fa-credit-card', desc: 'Swipe or tap terminal' },
+        { mode: 'Split (UPI + Cash)', label: 'Split Payment', icon: 'fa-code-branch', desc: 'Cash + UPI together' }
+      ];
+      const itemCount = (o.items || []).reduce((sum, i) => sum + Number(i.qty || 0), 0);
+      openModal(`
+        <form onsubmit="handleOrderSettle(event, '${o.id}')" class="flex flex-col">
+          <div class="p-5 sm:p-6 bg-gradient-to-br from-stone-950 via-stone-900 to-orange-950 text-white">
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <div class="text-[10px] font-bold uppercase tracking-[0.2em] text-orange-300">Order Settlement</div>
+                <h3 class="font-display text-2xl font-semibold mt-1">${esc(o.id)} · ${esc(o.tableName)}</h3>
+                <p class="text-[11px] text-stone-300 mt-1">${itemCount} item${itemCount === 1 ? '' : 's'} · ${esc(String(o.type || '').replace('_', '-'))} · Invoice ${esc(o.invoiceNo || '—')}</p>
+              </div>
+              <div class="text-right">
+                <div class="text-[10px] uppercase tracking-wider text-stone-400 font-semibold">Balance due</div>
+                <div class="text-2xl font-extrabold text-white leading-tight">${fmtCurrency(total)}</div>
+                <div class="text-[10px] text-stone-400">incl. GST ${fmtCurrency(Number(o.cgst || 0) + Number(o.sgst || 0))}</div>
+              </div>
+              <button type="button" onclick="closeModal()" class="text-stone-400 hover:text-white p-1 -mt-1 -mr-1"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+          </div>
+          <div class="p-5 sm:p-6 space-y-4 max-h-[68vh] overflow-y-auto">
+            <div class="rounded-2xl border border-stone-200 bg-stone-50 p-3.5 max-h-36 overflow-y-auto space-y-1.5">
+              ${(o.items || []).map(i => `<div class="flex justify-between text-xs text-stone-700"><span><strong>${i.qty}x</strong> ${esc(i.name)}</span><span class="font-semibold">${fmtCurrency((Number(i.price) + (i.addons || []).reduce((a, b) => a + Number(b.price || 0), 0)) * i.qty)}</span></div>`).join('')}
+            </div>
+
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-stone-500 mb-2">Payment Mode</label>
+              <div class="grid grid-cols-2 gap-2.5">
+                ${methods.map(p => {
+                  const active = s.mode === p.mode;
+                  return `
+                  <button type="button" onclick="setOrderSettleMode('${o.id}', '${p.mode}')" class="p-3.5 rounded-2xl border-2 text-left transition ${active ? 'border-orange-500 bg-orange-50/70 shadow-sm' : 'border-stone-200 hover:border-orange-300 bg-white'}">
+                    <div class="flex items-center justify-between">
+                      <i class="fa-solid ${p.icon} text-base ${active ? 'text-orange-600' : 'text-stone-400'}"></i>
+                      ${active ? '<i class="fa-solid fa-circle-check text-orange-600 text-xs"></i>' : ''}
+                    </div>
+                    <div class="font-bold text-[13px] text-stone-900 mt-2">${p.label}</div>
+                    <div class="text-[10.5px] text-stone-500">${p.desc}</div>
+                  </button>`;
+                }).join('')}
+              </div>
+            </div>
+
+            ${s.mode === 'UPI' ? `
+              <div class="p-3.5 rounded-2xl bg-orange-50/70 border border-orange-200/80 flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl bg-white border border-orange-200 flex items-center justify-center text-orange-600"><i class="fa-solid fa-qrcode"></i></div>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-stone-900">Collect on UPI · ${esc(rest.upiId || 'UPI not set')}</div>
+                  <div class="text-[11px] text-stone-500">Confirm the UPI payment on your terminal, then mark the order settled.</div>
+                </div>
+              </div>` : ''}
+
+            ${s.mode === 'Cash' ? (() => {
+              const cashVal = Number(s.cashReceived !== '' && s.cashReceived !== undefined && s.cashReceived !== null ? s.cashReceived : total);
+              const short = cashVal < total - 0.01;
+              return `
+              <div class="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Received</label>
+                    <div class="relative">
+                      <span class="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400 text-xs font-bold">₹</span>
+                      <input id="settle-cash-input" name="cashReceived" type="number" step="0.01" min="0" value="${esc(s.cashReceived !== '' && s.cashReceived !== undefined && s.cashReceived !== null ? s.cashReceived : total.toFixed(2))}" oninput="STATE.ui.orderSettle.cashReceived=this.value; updateOrderSettleCash(${total});" class="w-full pl-7 pr-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Change Due</label>
+                    <div id="settle-cash-change" class="px-3 py-2 rounded-xl bg-white border border-stone-200 text-sm font-bold ${short ? 'text-rose-600' : 'text-orange-700'}">${short ? 'Short by ' + fmtCurrency(total - cashVal) : fmtCurrency(cashVal - total)}</div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  <button type="button" onclick="setOrderSettleCash(${total}, 'exact')" class="tender-chip px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-stone-700">Exact ${fmtCurrency(total)}</button>
+                  ${[100, 200, 500, 1000, 2000].map(amt => `<button type="button" onclick="setOrderSettleCash(${total}, ${amt})" class="tender-chip px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-stone-700">₹${amt}</button>`).join('')}
+                </div>
+              </div>`;
+            })() : ''}
+
+            ${s.mode === 'Split (UPI + Cash)' ? `
+              <div class="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">Cash Part (₹)</label>
+                    <input id="settle-split-cash" name="splitCash" type="number" step="0.01" min="0" value="${esc(s.splitCash ?? '')}" oninput="STATE.ui.orderSettle.splitCash=this.value; syncOrderSettleSplit(${total}, 'cash');" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold uppercase text-stone-500 mb-1">UPI Part (₹)</label>
+                    <input id="settle-split-upi" name="splitUpi" type="number" step="0.01" min="0" value="${esc(s.splitUpi ?? '')}" oninput="STATE.ui.orderSettle.splitUpi=this.value; syncOrderSettleSplit(${total}, 'upi');" class="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-bold" />
+                  </div>
+                </div>
+                <div id="settle-split-summary" class="text-[10.5px] text-stone-500">Cash ${fmtCurrency(Number(s.splitCash || 0))} + UPI ${fmtCurrency(Number(s.splitUpi || 0))} = <strong>${fmtCurrency(Number(s.splitCash || 0) + Number(s.splitUpi || 0))}</strong> · Bill ${fmtCurrency(total)}</div>
+              </div>` : ''}
+
+            <label class="flex items-center gap-2.5 p-3 rounded-xl border border-stone-200 bg-white cursor-pointer hover:border-orange-300">
+              <input type="checkbox" name="printBill" ${s.printBill !== false ? 'checked' : ''} onchange="STATE.ui.orderSettle.printBill=this.checked" class="accent-orange-600 w-4 h-4" />
+              <span>
+                <span class="block text-xs font-bold text-stone-900">Print GST Bill after settlement</span>
+                <span class="block text-[10px] text-stone-500">Thermal tax invoice · ${esc(getPrintSettings(rest).printerName)} (${esc(getPrintSettings(rest).paperWidth)})</span>
+              </span>
+            </label>
+          </div>
+          <div class="p-4 sm:px-6 border-t border-stone-200 bg-stone-50/70 flex items-center justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl border border-stone-200 bg-white text-xs font-semibold text-stone-700 hover:bg-stone-50">Cancel</button>
+            <button type="submit" id="order-settle-submit" class="px-5 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-70 disabled:cursor-wait text-white text-xs font-bold shadow-lg shadow-orange-600/20 inline-flex items-center justify-center gap-2">
+              <i class="fa-solid fa-print"></i> Settle · ${fmtCurrency(total)}
+            </button>
+          </div>
+        </form>
+      `, 'max-w-2xl');
+    }
+
+    async function handleOrderSettle(e, orderId) {
+      e.preventDefault();
+      if (orderSettleBusy) return;
+      const o = STATE.orders.find(x => x.id === orderId);
+      if (!o) return;
+      const fd = new FormData(e.target);
+      const s = getOrderSettleState(orderId);
+      const mode = s.mode || 'UPI';
+      const printBill = fd.get('printBill') === 'on';
+      const total = Number(o.total || 0);
+      const payload = { paymentMethod: mode, complete: true, print: { bill: printBill, kot: false } };
+      if (mode === 'Cash') {
+        const received = Number(fd.get('cashReceived') || total);
+        if (!Number.isFinite(received) || received + 0.005 < total) {
+          showToast('Cash received is less than the bill total', 'warning');
+          return;
+        }
+        payload.cashReceived = Number(received.toFixed(2));
+      } else if (mode === 'Split (UPI + Cash)') {
+        const cashPart = Number(fd.get('splitCash') || 0);
+        const upiPart = Number(fd.get('splitUpi') || 0);
+        if (!Number.isFinite(cashPart) || !Number.isFinite(upiPart) || cashPart < 0 || upiPart < 0 || Math.abs((cashPart + upiPart) - total) > 0.01) {
+          showToast('Split amounts should add up to the payable total', 'warning');
+          return;
+        }
+        payload.splitCash = Number(cashPart.toFixed(2));
+        payload.splitUpi = Number(upiPart.toFixed(2));
+      }
+      orderSettleBusy = true;
+      const btn = document.getElementById('order-settle-submit');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Settling order...';
+      }
+      try {
+        let jobs = [];
+        let settledOrder = null;
+        if (API_ONLINE) {
+          try {
+            const res = await apiRequest(`/api/orders/${encodeURIComponent(orderId)}/settle`, { method: 'POST', body: payload });
+            settledOrder = res.order;
+            jobs = res.jobs || [];
+            if (res.state) {
+              ['orders', 'tables', 'customers', 'notifications', 'menu', 'inventory', 'stockLogs'].forEach(k => {
+                if (res.state[k] !== undefined) STATE[k] = res.state[k];
+              });
+            }
+          } catch (err) {
+            if (err.status === 401) return;
+            if (err.status && err.status >= 400 && err.status < 500) {
+              showToast(err.message || 'Unable to settle order', 'error');
+              return;
+            }
+            console.warn('Server settle failed, falling back locally:', err.message);
+            showToast('Backend unavailable — recording settlement locally', 'warning');
+          }
+        }
+        if (!settledOrder) {
+          const order = STATE.orders.find(x => x.id === orderId) || o;
+          order.paymentStatus = 'Paid';
+          order.paymentMethod = mode;
+          order.status = 'COMPLETED';
+          order.paidAt = new Date().toISOString();
+          if (mode === 'Cash') {
+            order.cashReceived = payload.cashReceived;
+            order.changeDue = Number((payload.cashReceived - total).toFixed(2));
+          } else {
+            delete order.cashReceived;
+            delete order.changeDue;
+          }
+          order.splitPayment = mode === 'Split (UPI + Cash)'
+            ? `Cash ₹${payload.splitCash.toFixed(2)} + UPI ₹${payload.splitUpi.toFixed(2)}`
+            : '';
+          if (order.tableId) {
+            const tbl = (STATE.tables || []).find(t => t.id === order.tableId);
+            if (tbl && tbl.orderId === order.id) { tbl.status = 'Cleaning'; tbl.orderId = null; }
+          }
+          deductInventoryForOrder(order);
+          if (order.customerId && !order.customerCounted) {
+            const cust = (STATE.customers || []).find(c => c.id === order.customerId);
+            if (cust) {
+              cust.visits = Number(cust.visits || 0) + 1;
+              cust.totalSpend = Number((Number(cust.totalSpend || 0) + total).toFixed(2));
+              cust.points = Number(cust.points || 0) + Math.floor(total / 20);
+              cust.lastVisit = todayStr();
+            }
+            order.customerCounted = true;
+          }
+          addNotification(`Payment received ${order.id}`, `${order.tableName} settled via ${mode} · ${fmtCurrency(total)}`, 'order');
+          if (printBill) jobs.push(await enqueuePrintJob('BILL', order, getActiveRestaurant()));
+          settledOrder = order;
+        } else if (jobs.length) {
+          STATE.printJobs = [...jobs, ...(STATE.printJobs || []).filter(j => !jobs.some(nj => nj.id === j.id))].slice(0, 100);
+        }
+        STATE.ui.orderSettle = null;
+        saveState();
+        closeModal();
+        showToast(`Order ${settledOrder.id} settled · ${fmtCurrency(settledOrder.total)} (${mode})`);
+        renderApp();
+        if (jobs.length) {
+          await dispatchBrowserFallback(jobs);
+          if (API_ONLINE) await refreshPrintJobs();
+          renderApp();
+        }
+      } finally {
+        orderSettleBusy = false;
+        if (btn && document.body.contains(btn)) {
+          btn.disabled = false;
+          btn.innerHTML = `<i class="fa-solid fa-print"></i> Settle · ${fmtCurrency(total)}`;
+        }
+      }
     }
 
     // =====================================================================
@@ -3725,7 +4681,7 @@
             ${t.orderId ? `
               <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between">
                 <span class="text-xs font-semibold text-amber-900">Active Order: ${esc(t.orderId)}</span>
-                <button onclick="advanceOrderStatus('${t.orderId}', 'COMPLETED'); closeModal();" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">Close & Settle Table</button>
+                <button onclick="advanceOrderStatus('${t.orderId}', 'COMPLETED')" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">Close & Settle Table</button>
               </div>
             ` : ''}
           </div>
@@ -4017,9 +4973,9 @@
               <span class="px-2 py-0.5 rounded bg-white/20 font-bold">PUBLIC MICROSITE</span>
               <span>Live Customer Reservation Portal for <strong>${esc(rest.name)}</strong></span>
             </div>
-            <button onclick="navigateTo('bookings')" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold">
-              ← Back to Restaurant OS Admin
-            </button>
+            ${currentRole()
+              ? `<button onclick="navigateTo('bookings')" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold">← Back to Restaurant OS Admin</button>`
+              : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
           </div>
 
           <!-- Public Navbar -->
@@ -4258,23 +5214,62 @@
       `;
     }
 
-    function handlePublicReservationSubmit(e) {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      const date = fd.get('date');
-      const timeSlot = fd.get('timeSlot');
-      const guests = Number(fd.get('guests'));
-      const preference = fd.get('preference');
-      const phone = fd.get('phone');
+    let publicBookingBusy = false;
 
-      // Prevent duplicate reservation by same phone at same date & slot
+    async function handlePublicReservationSubmit(e) {
+      e.preventDefault();
+      if (publicBookingBusy) return;
+      const form = e.target;
+      const fd = new FormData(form);
+      const rest = getActiveRestaurant();
+      const customerName = String(fd.get('customerName') || '').trim();
+      const phone = String(fd.get('phone') || '').trim();
+      const email = String(fd.get('email') || '').trim();
+      const date = String(fd.get('date') || todayStr());
+      const timeSlot = String(fd.get('timeSlot') || '08:00 PM');
+      const guests = Math.max(1, Number(fd.get('guests') || 2));
+      const preference = String(fd.get('preference') || 'Any');
+      const notes = String(fd.get('notes') || '').trim();
+      if (!customerName || !phone) {
+        showToast('Please add your name and mobile number.', 'warning');
+        return;
+      }
+
+      if (API_ONLINE) {
+        publicBookingBusy = true;
+        try {
+          const res = await apiRequest('/api/public/bookings', {
+            method: 'POST',
+            body: { restaurantId: rest.id, customerName, phone, email, date, timeSlot, guests, preference, notes },
+            skipAuthRedirect: true,
+            noToken: true
+          });
+          if (res && res.booking) {
+            mergeServerState(res.state);
+            STATE.ui.publicBookingConfirmation = res.booking;
+            saveState();
+            showToast(`Reservation ${res.booking.id} submitted!`);
+            renderApp();
+            return;
+          }
+        } catch (err) {
+          if (err.status && err.status >= 400 && err.status < 500) {
+            showToast(err.message || 'Booking could not be submitted. Please choose another slot.', 'warning');
+            return;
+          }
+          console.warn('Public booking API unavailable, falling back locally:', err.message);
+        } finally {
+          publicBookingBusy = false;
+        }
+      }
+
+      // Offline / static fallback: persist booking in browser state only.
       const dup = STATE.bookings.find(b => b.phone === phone && b.date === date && b.timeSlot === timeSlot && !['Cancelled', 'Rejected'].includes(b.status));
       if (dup) {
         showToast(`You already have booking ${dup.id} for ${date} at ${timeSlot}!`, 'warning');
         return;
       }
 
-      // Auto-find matching available table if possible
       const bookedTableIds = STATE.bookings
         .filter(b => b.date === date && b.timeSlot === timeSlot && ['Confirmed', 'Arrived'].includes(b.status) && b.tableId)
         .map(b => b.tableId);
@@ -4284,17 +5279,17 @@
 
       const booking = {
         id: `BK-${Math.floor(8045 + Math.random() * 1900)}`,
-        restaurantId: STATE.ui.activeRestaurantId,
-        customerName: fd.get('customerName'),
+        restaurantId: rest.id,
+        customerName,
         phone,
-        email: fd.get('email'),
+        email,
         date,
         timeSlot,
         guests,
         preference,
         tableId: candidateTable ? candidateTable.id : '',
         status: 'Pending',
-        notes: fd.get('notes') || '',
+        notes,
         createdAt: Date.now()
       };
 
@@ -4309,7 +5304,7 @@
     function lookupPublicBooking() {
       const code = (document.getElementById('lookup-booking-id')?.value || '').trim().toUpperCase();
       const resDiv = document.getElementById('lookup-booking-result');
-      const b = STATE.bookings.find(x => x.id.toUpperCase() === code);
+      const b = STATE.bookings.find(x => String(x.id || '').toUpperCase() === code);
       if (!b) {
         resDiv.innerHTML = `<div class="text-xs text-rose-400">No reservation found with ID "${esc(code)}".</div>`;
         return;
@@ -4322,23 +5317,71 @@
           </div>
           <div>${esc(b.customerName)} • ${b.guests} Guests</div>
           <div>${esc(b.date)} at ${esc(b.timeSlot)}</div>
-          ${!['Cancelled', 'Completed'].includes(b.status) ? `
+          ${!['Cancelled', 'Rejected', 'Completed'].includes(b.status) ? `
             <div class="flex gap-2 pt-2">
-              <button onclick="reschedulePublicBooking('${b.id}')" class="px-3 py-1.5 rounded-lg bg-amber-500 text-stone-950 font-bold">Move +1 Hr</button>
-              <button onclick="updateBookingStatus('${b.id}', 'Cancelled')" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold">Cancel Booking</button>
+              <button onclick="reschedulePublicBooking('${esc(b.id)}')" class="px-3 py-1.5 rounded-lg bg-amber-500 text-stone-950 font-bold">Move +1 Hr</button>
+              <button onclick="cancelPublicBooking('${esc(b.id)}')" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold">Cancel Booking</button>
             </div>
           ` : ''}
         </div>
       `;
     }
 
-    function reschedulePublicBooking(bookingId) {
+    async function reschedulePublicBooking(bookingId) {
       const b = STATE.bookings.find(x => x.id === bookingId);
       if (!b) return;
-      b.timeSlot = b.timeSlot === '08:00 PM' ? '09:00 PM' : '08:00 PM';
+      const nextSlot = b.timeSlot === '08:00 PM' ? '09:00 PM' : '08:00 PM';
+      if (API_ONLINE) {
+        try {
+          const res = await apiRequest(`/api/public/bookings/${encodeURIComponent(bookingId)}`, {
+            method: 'PATCH', body: { timeSlot: nextSlot }, skipAuthRedirect: true, noToken: true
+          });
+          if (res && res.booking) {
+            mergeServerState(res.state);
+            saveState();
+            showToast(`Rescheduled ${res.booking.id} to ${res.booking.timeSlot}`);
+            renderApp();
+            return;
+          }
+        } catch (err) {
+          showToast(err.message || 'Unable to reschedule this booking.', 'error');
+          return;
+        }
+      }
+      b.timeSlot = nextSlot;
       b.status = 'Pending';
       saveState();
       showToast(`Rescheduled ${b.id} to ${b.timeSlot}`);
+      renderApp();
+    }
+
+    async function cancelPublicBooking(bookingId) {
+      const b = STATE.bookings.find(x => x.id === bookingId);
+      if (!b) return;
+      if (API_ONLINE) {
+        try {
+          const res = await apiRequest(`/api/public/bookings/${encodeURIComponent(bookingId)}`, {
+            method: 'PATCH', body: { status: 'Cancelled' }, skipAuthRedirect: true, noToken: true
+          });
+          if (res && res.booking) {
+            mergeServerState(res.state);
+            saveState();
+            showToast(`Reservation ${res.booking.id} cancelled.`);
+            renderApp();
+            return;
+          }
+        } catch (err) {
+          showToast(err.message || 'Unable to cancel this booking.', 'error');
+          return;
+        }
+      }
+      b.status = 'Cancelled';
+      if (b.tableId) {
+        const tbl = STATE.tables.find(t => t.id === b.tableId);
+        if (tbl && tbl.status === 'Reserved') tbl.status = 'Available';
+      }
+      saveState();
+      showToast(`Reservation ${b.id} cancelled.`);
       renderApp();
     }
 
@@ -4410,7 +5453,9 @@
           <!-- Top Admin Switcher Bar -->
           <div class="w-full bg-orange-600 text-white px-4 py-2 text-xs flex items-center justify-between sticky top-0 z-50">
             <span><strong>QR DINE-IN SIMULATOR</strong> • Scanning Table <strong>${esc(tableId)}</strong></span>
-            <button onclick="navigateTo('qr_ordering')" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold">← Exit QR View</button>
+            ${currentRole()
+              ? `<button onclick="navigateTo('qr_ordering')" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold">← Exit QR View</button>`
+              : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
           </div>
 
           <!-- Mobile Phone Frame Container -->
@@ -4527,10 +5572,51 @@
       renderApp();
     }
 
-    function submitQrTableOrder() {
+    let qrOrderBusy = false;
+
+    async function submitQrTableOrder() {
+      if (qrOrderBusy) return;
       if (STATE.ui.qrCart.length === 0) return;
       const rest = getActiveRestaurant();
       const table = STATE.tables.find(t => t.id === STATE.ui.qrTableId) || STATE.tables[0];
+      const tableId = table ? table.id : STATE.ui.qrTableId;
+      const payment = STATE.ui.qrPaymentMethod === 'upi' ? 'upi' : 'counter';
+      const cartPayload = STATE.ui.qrCart.map(c => ({ menuId: c.menuId, name: c.name, qty: c.qty }));
+
+      if (API_ONLINE) {
+        qrOrderBusy = true;
+        try {
+          const res = await apiRequest('/api/public/qr-orders', {
+            method: 'POST',
+            body: { restaurantId: rest.id, tableId, items: cartPayload, paymentMethod: payment },
+            skipAuthRedirect: true,
+            noToken: true
+          });
+          if (res && res.order) {
+            mergeServerState(res.state);
+            const jobs = res.jobs || [];
+            if (jobs.length) {
+              STATE.printJobs = [...jobs, ...(STATE.printJobs || []).filter(j => !jobs.some(nj => nj.id === j.id))].slice(0, 100);
+            }
+            STATE.ui.qrOrderSuccess = res.order;
+            STATE.ui.qrCart = [];
+            saveState();
+            showToast(`QR Order ${res.order.id} sent directly to Kitchen & POS!`);
+            renderApp();
+            return;
+          }
+        } catch (err) {
+          if (err.status && err.status >= 400 && err.status < 500) {
+            showToast(err.message || 'Order could not be placed. Please try again.', 'warning');
+            return;
+          }
+          console.warn('Public QR order API unavailable, falling back locally:', err.message);
+        } finally {
+          qrOrderBusy = false;
+        }
+      }
+
+      // Offline / static fallback.
       const subtotal = STATE.ui.qrCart.reduce((s, i) => s + i.price * i.qty, 0);
       const cgst = Number(((subtotal * rest.cgstRate) / 100).toFixed(2));
       const sgst = Number(((subtotal * rest.sgstRate) / 100).toFixed(2));
@@ -4542,13 +5628,13 @@
         restaurantId: rest.id,
         type: 'DINE_IN',
         source: 'QR_ORDER',
-        tableId: table.id,
-        tableName: table.name,
-        customerName: `QR Guest (${table.name})`,
+        tableId,
+        tableName: table ? table.name : 'Table',
+        customerName: `QR Guest (${table ? table.name : 'Table'})`,
         customerPhone: '+91 98000 11223',
         status: 'NEW',
         paymentStatus: 'Pending',
-        paymentMethod: STATE.ui.qrPaymentMethod === 'upi' ? 'UPI' : 'Pay at Counter',
+        paymentMethod: payment === 'upi' ? 'UPI' : 'Pay at Counter',
         createdAt: Date.now(),
         date: todayStr(),
         items: STATE.ui.qrCart.map(c => ({ name: c.name, qty: c.qty, price: c.price, isVeg: c.isVeg, variant: 'Standard', addons: [], note: 'Self QR Order' })),
@@ -4561,11 +5647,10 @@
       };
 
       STATE.orders.unshift(order);
-      table.status = 'Occupied';
-      table.orderId = order.id;
+      if (table) { table.status = 'Occupied'; table.orderId = order.id; }
       STATE.ui.qrOrderSuccess = order;
       STATE.ui.qrCart = [];
-      addNotification(`New QR Order ${order.id}`, `Table ${table.name} placed order (${fmtCurrency(total)}) via QR Menu`, 'order');
+      addNotification(`New QR Order ${order.id}`, `Table ${order.tableName} placed order (${fmtCurrency(total)}) via QR Menu`, 'order');
       saveState();
       showToast(`QR Order ${order.id} sent directly to Kitchen & POS!`);
       renderApp();
@@ -5092,20 +6177,53 @@
       if (r.status === 'New') r.status = 'Published';
       saveState(); renderApp(); showToast('Reply saved.');
     }
-    function submitPublicReview(e) {
+    let publicReviewBusy = false;
+
+    async function submitPublicReview(e) {
       e.preventDefault();
-      const fd = new FormData(e.target);
+      if (publicReviewBusy) return;
+      const form = e.target;
+      const fd = new FormData(form);
       const rest = getActiveRestaurant();
-      const name = String(fd.get('name')||'').trim();
-      const message = String(fd.get('message')||'').trim();
-      const rating = Math.max(1, Math.min(5, Number(fd.get('rating')||5)));
+      const name = String(fd.get('name') || '').trim();
+      const message = String(fd.get('message') || '').trim();
+      const rating = Math.max(1, Math.min(5, Number(fd.get('rating') || 5)));
       if (!name || !message) { showToast('Please add your name and feedback.', 'warning'); return; }
+      const source = STATE.ui.mode === 'QR_MENU' ? 'QR' : 'Website';
+
+      if (API_ONLINE) {
+        publicReviewBusy = true;
+        try {
+          const res = await apiRequest('/api/public/reviews', {
+            method: 'POST',
+            body: { restaurantId: rest.id, name, rating, message, source },
+            skipAuthRedirect: true,
+            noToken: true
+          });
+          if (res && res.review) {
+            mergeServerState(res.state);
+            saveState();
+            showToast('Thank you! Your review was submitted.', 'success');
+            renderApp();
+            return;
+          }
+        } catch (err) {
+          if (err.status && err.status >= 400 && err.status < 500) {
+            showToast(err.message || 'Review could not be submitted.', 'warning');
+            return;
+          }
+          console.warn('Public review API unavailable, falling back locally:', err.message);
+        } finally {
+          publicReviewBusy = false;
+        }
+      }
+
       (STATE.reviews = STATE.reviews || []).unshift({
         id: uid('RV'), restaurantId: rest.id, name, rating, message,
-        date: todayStr(), source: STATE.ui.mode === 'QR_MENU' ? 'QR' : 'Website', status: 'New', reply: ''
+        date: todayStr(), source, status: 'New', reply: ''
       });
       saveState();
-      e.target.reset();
+      form.reset();
       showToast('Thank you! Your review was submitted.', 'success');
       renderApp();
     }
@@ -5147,7 +6265,7 @@
             </div>
             <textarea name="message" required rows="3" maxlength="500" placeholder="What did you enjoy? What can we improve?" class="${inputCls} resize-y"></textarea>
             <div class="flex items-center justify-between gap-3 flex-wrap">
-              <p class="${dark ? 'text-[11px] text-stone-500' : 'text-[11px] text-stone-400'}">Demo: feedback is stored locally and appears in the admin Reviews module.</p>
+              <p class="${dark ? 'text-[11px] text-stone-500' : 'text-[11px] text-stone-400'}">${API_ONLINE ? 'Saved to the restaurant database and shown in the admin Reviews module.' : 'Demo: feedback is stored in this browser and appears in the admin Reviews module.'}</p>
               <button type="submit" class="${dark ? 'px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950' : 'px-4 py-2.5 rounded-xl bg-stone-900 hover:bg-orange-600 text-white'} text-xs font-bold">Submit review</button>
             </div>
           </form>
@@ -5275,8 +6393,127 @@
               </div>
             `).join('')}
           </div>
+
+          ${currentRole() === 'owner' ? `
+          <div class="bg-white rounded-2xl border border-stone-200/90 shadow-xs overflow-hidden">
+            <div class="p-4 border-b border-stone-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 class="font-bold text-stone-900">Workspace Login Accounts</h3>
+                <p class="text-xs text-stone-500">Email + PIN credentials accepted on the sign-in page. ${API_ONLINE ? 'PINs are verified server-side in SQLite and never returned to the browser.' : 'Offline demo: PINs are checked in this browser only.'}</p>
+              </div>
+              <button onclick="openStaffAccountModal()" class="px-3.5 py-2 rounded-xl border border-stone-200 hover:bg-stone-50 text-xs font-bold text-stone-700">
+                <i class="fa-solid fa-user-plus mr-1.5"></i> Add Login
+              </button>
+            </div>
+            <div class="divide-y divide-stone-100">
+              ${(STATE.staffAccounts || []).map(a => {
+                const initials = String(a.name || 'SR').replace(/\s*\(.*\)/, '').split(' ').filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase();
+                const roleClass = a.role === 'owner' ? 'bg-stone-900 text-white' : a.role === 'manager' ? 'bg-amber-100 text-amber-800' : 'bg-stone-100 text-stone-700';
+                return `
+                  <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="flex items-center gap-3 min-w-0">
+                      <span class="w-9 h-9 rounded-xl bg-orange-50 text-orange-700 border border-orange-100 flex items-center justify-center font-extrabold text-xs shrink-0">${esc(initials || 'SR')}</span>
+                      <div class="min-w-0">
+                        <div class="text-sm font-bold text-stone-900 truncate">${esc(a.name)} ${a.id === STATE.staffSession?.id ? '<span class="ml-1 text-[9.5px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1.5 py-0.5">You</span>' : ''}</div>
+                        <div class="text-[11px] text-stone-500 truncate"><span class="font-mono">${esc(a.email || localAccountIdentifier(a))}</span> · ID <span class="font-mono">${esc(a.id)}</span></div>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <span class="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${roleClass}">${esc(ROLE_PERMS[a.role]?.label || a.role)}</span>
+                      <button onclick="openStaffAccountModal('${esc(a.id)}')" class="px-3 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-50 text-xs font-semibold text-stone-700"><i class="fa-solid fa-pen-to-square mr-1"></i>Edit</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+          ` : ''}
         </div>
       `;
+    }
+
+    function openStaffAccountModal(accountId) {
+      if (currentRole() !== 'owner') { showToast('Only the Owner can manage login accounts.', 'error'); return; }
+      const account = accountId ? (STATE.staffAccounts || []).find(a => a.id === accountId) : null;
+      if (accountId && !account) return;
+      const isNew = !account;
+      openModal(`
+        <form onsubmit="handleStaffAccountSave(event, '${isNew ? '' : esc(account.id)}')" class="p-6 space-y-4">
+          <div class="flex items-center justify-between pb-3 border-b border-stone-100">
+            <div>
+              <h3 class="font-bold text-stone-900 text-lg">${isNew ? 'Add Workspace Login' : 'Edit Workspace Login'}</h3>
+              <p class="text-xs text-stone-500 mt-0.5">${isNew ? 'Create an email + PIN login for a team member.' : `Account ID ${esc(account.id)} · ${esc(ROLE_PERMS[account.role]?.label || account.role)}`}</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-stone-400 hover:text-stone-600"><i class="fa-solid fa-xmark"></i></button>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-stone-700 mb-1.5">Display name *</label>
+            <input name="name" required maxlength="60" value="${esc(account?.name || '')}" placeholder="e.g., Neha (Cashier)" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-stone-700 mb-1.5">Email / login ID *</label>
+              <input name="email" type="email" required maxlength="80" value="${esc(account?.email || '')}" placeholder="name@spiceroute.in" autocomplete="off" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-stone-700 mb-1.5">Role *</label>
+              <select name="role" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm">
+                ${['owner', 'manager', 'staff'].map(r => `<option value="${r}" ${(account?.role || 'staff') === r ? 'selected' : ''}>${ROLE_PERMS[r].label}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-stone-700 mb-1.5">${isNew ? 'PIN *' : 'New PIN (leave blank to keep current)'}</label>
+            <input name="pin" type="password" inputmode="numeric" maxlength="8" pattern="[0-9]{4,8}" autocomplete="new-password" value="" placeholder="${isNew ? '4 to 8 digits' : 'Unchanged'}" ${isNew ? 'required' : ''} class="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 text-sm tracking-[0.2em]" />
+            <p class="text-[10.5px] text-stone-500 mt-1.5">4–8 digits. ${API_ONLINE ? 'The PIN is stored server-side and never returned in API responses.' : 'Offline demo: the PIN is stored in this browser.'}</p>
+          </div>
+          <div class="flex justify-end gap-2 pt-3 border-t border-stone-100">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-stone-200 text-xs font-semibold">Cancel</button>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold">${isNew ? 'Create Login' : 'Save Changes'}</button>
+          </div>
+        </form>
+      `);
+    }
+
+    function handleStaffAccountSave(e, accountId) {
+      e.preventDefault();
+      if (currentRole() !== 'owner') { showToast('Only the Owner can manage login accounts.', 'error'); return; }
+      const fd = new FormData(e.target);
+      const name = String(fd.get('name') || '').trim();
+      const email = String(fd.get('email') || '').trim().toLowerCase();
+      const role = String(fd.get('role') || 'staff');
+      const pin = String(fd.get('pin') || '').trim();
+      if (!name || !email) { showToast('Name and email are required.', 'warning'); return; }
+      if (!ROLE_PERMS[role]) { showToast('Choose a valid role.', 'warning'); return; }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Enter a valid email address for login.', 'warning'); return; }
+      const accounts = STATE.staffAccounts || (STATE.staffAccounts = []);
+      const existing = accountId ? accounts.find(a => a.id === accountId) : null;
+      if (accountId && !existing) return;
+      if (pin && !/^\d{4,8}$/.test(pin)) { showToast('PIN must be 4 to 8 digits.', 'warning'); return; }
+      if (!existing && !pin) { showToast('Set a 4–8 digit PIN for the new login.', 'warning'); return; }
+      const clash = accounts.find(a => a.id !== (existing && existing.id) && String(a.email || STAFF_EMAIL_FALLBACK[a.id] || '').toLowerCase() === email);
+      if (clash) { showToast('That email is already used by another login.', 'warning'); return; }
+      if (existing && existing.role === 'owner' && role !== 'owner') {
+        const owners = accounts.filter(a => a.role === 'owner');
+        if (owners.length <= 1) { showToast('Keep at least one Owner login enabled.', 'warning'); return; }
+      }
+      if (existing) {
+        existing.name = name;
+        existing.email = email;
+        existing.role = role;
+        if (pin) existing.pin = pin;
+        if (existing.id === STATE.staffSession?.id) {
+          STATE.staffSession = { ...STATE.staffSession, name, email, role };
+          if (!canAccessModule(STATE.ui.activeModule)) STATE.ui.activeModule = 'dashboard';
+        }
+      } else {
+        const id = `U-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+        accounts.push({ id, name, email, role, pin });
+      }
+      saveState();
+      closeModal();
+      showToast(existing ? `Login updated for ${email}` : `Workspace login created for ${email}`);
+      renderApp();
     }
 
     function openAddStaffModal() {
@@ -6051,8 +7288,11 @@
 
     // Boot Application
     window.addEventListener('hashchange', () => {
-      applyHashRoute();
-      renderApp();
+      const h = (location.hash || '').replace(/^#/, '');
+      if (h === 'booking' || h.startsWith('qr/') || h === 'login' || h === '' || h === 'admin') {
+        applyHashRoute();
+        renderApp();
+      }
     });
     window.addEventListener('DOMContentLoaded', () => {
       bootApp();

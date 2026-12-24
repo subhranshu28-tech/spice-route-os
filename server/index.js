@@ -147,6 +147,73 @@ function snapshotRest(rest) {
   };
 }
 
+function getAuthToken(req, body) {
+  const header = req.headers['x-session-token'];
+  const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  return (body && body.token) || header || bearer || null;
+}
+
+function requireAuth(req, body) {
+  const token = getAuthToken(req, body);
+  const session = token ? store.getSession(token) : null;
+  if (!session) {
+    const err = new Error('Please sign in to continue');
+    err.status = 401;
+    throw err;
+  }
+  return session;
+}
+
+function publicState(state) {
+  if (!state) return null;
+  const copy = { ...state };
+  delete copy.staffSession;
+  delete copy.printJobs;
+  if (Array.isArray(state.staffAccounts)) {
+    copy.staffAccounts = state.staffAccounts.map(({ pin, ...account }) => account);
+  }
+  return copy;
+}
+
+function deductInventoryForOrder(state, order) {
+  if (order.stockDeducted) return;
+  const restId = order.restaurantId;
+  const menu = state.menu || [];
+  const inventory = state.inventory || [];
+  (order.items || []).forEach((item) => {
+    const menuObj = menu.find((m) => m.name === item.name && m.restaurantId === restId) || menu.find((m) => m.name === item.name);
+    if (!menuObj || !Array.isArray(menuObj.recipe)) return;
+    menuObj.recipe.forEach((rec) => {
+      const inv = inventory.find((i) => i.id === rec.ingredientId);
+      if (!inv) return;
+      const used = Number((Number(rec.qty || 0) * Number(item.qty || 0)).toFixed(2));
+      inv.stock = Math.max(0, Number((Number(inv.stock || 0) - used).toFixed(2)));
+      state.stockLogs = state.stockLogs || [];
+      state.stockLogs.unshift({
+        id: store.makeId('SL'),
+        date: istDate(),
+        time: istTime(),
+        ingredientName: inv.name,
+        type: 'Order Deduction',
+        change: `-${used} ${inv.unit}`,
+        note: `Auto-deducted for Order ${order.id}`
+      });
+      if (inv.stock <= inv.minStock) {
+        state.notifications = state.notifications || [];
+        state.notifications.unshift({
+          id: store.makeId('NOT'),
+          title: `Low Stock: ${inv.name}`,
+          message: `Remaining ${inv.stock} ${inv.unit} (Min: ${inv.minStock} ${inv.unit})`,
+          time: 'Just now',
+          type: 'inventory',
+          read: false
+        });
+      }
+    });
+  });
+  order.stockDeducted = true;
+}
+
 function snapshotOrder(order) {
   return {
     id: order.id,
@@ -254,6 +321,8 @@ function normalizeDraft(state, body) {
       paymentMethod: draft.paymentMethod || 'Unpaid',
       cashReceived: draft.cashReceived !== undefined && draft.cashReceived !== '' ? Number(draft.cashReceived) : undefined,
       changeDue: draft.changeDue !== undefined && draft.changeDue !== '' ? Number(draft.changeDue) : undefined,
+      splitCash: draft.splitCash !== undefined && draft.splitCash !== '' ? Number(draft.splitCash) : undefined,
+      splitUpi: draft.splitUpi !== undefined && draft.splitUpi !== '' ? Number(draft.splitUpi) : undefined,
       splitPayment: draft.splitPayment || '',
       items: normalizedItems,
       subtotal,
@@ -372,9 +441,15 @@ route('GET', '/api/health', async (req, res) => {
   });
 });
 
-route('GET', '/api/state', async (req, res) => {
+route('GET', '/api/bootstrap', async (req, res) => {
   const row = store.getState();
-  sendJson(res, 200, { data: row?.data || null, updatedAt: row?.updatedAt || null });
+  sendJson(res, 200, { data: publicState(row?.data || null), updatedAt: row?.updatedAt || null, online: true });
+});
+
+route('GET', '/api/state', async (req, res) => {
+  requireAuth(req);
+  const row = store.getState();
+  sendJson(res, 200, { data: publicState(row?.data || null), updatedAt: row?.updatedAt || null });
 });
 
 route('PUT', '/api/state', async (req, res) => {
@@ -383,46 +458,162 @@ route('PUT', '/api/state', async (req, res) => {
   if (!data || !Array.isArray(data.restaurants) || !data.ui) {
     return sendJson(res, 400, { error: 'Invalid state payload' });
   }
+  const existing = store.getState()?.data || null;
+  // First-run seeding is allowed while the database is empty; after that only signed-in staff can write.
+  if (existing) requireAuth(req, body);
   // Print jobs live in their own SQLite table; never accept them from client snapshots.
   delete data.printJobs;
+  delete data.staffSession;
+  // Never let a redacted client snapshot wipe stored staff PINs.
+  if (existing && Array.isArray(existing.staffAccounts) && Array.isArray(data.staffAccounts)) {
+    data.staffAccounts = data.staffAccounts.map((acc) => {
+      const prev = existing.staffAccounts.find((p) => p.id === acc.id);
+      return { ...acc, pin: acc.pin || (prev ? prev.pin : '') };
+    });
+  }
   const updatedAt = store.setState(data);
   sendJson(res, 200, { ok: true, updatedAt });
 });
 
 route('DELETE', '/api/state', async (req, res) => {
+  requireAuth(req);
   store.resetState();
   sendJson(res, 200, { ok: true });
 });
 
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+
+function loginThrottleKey(req, identifier) {
+  const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  return `${ip}:${String(identifier || '').trim().toLowerCase()}`;
+}
+
+function loginBlocked(key) {
+  const rec = loginAttempts.get(key);
+  if (!rec) return false;
+  if (Date.now() - rec.first > LOGIN_WINDOW_MS) {
+    loginAttempts.delete(key);
+    return false;
+  }
+  return rec.count >= LOGIN_MAX_FAILURES;
+}
+
+function recordLoginFailure(key) {
+  const now = Date.now();
+  const rec = loginAttempts.get(key);
+  if (!rec || now - rec.first > LOGIN_WINDOW_MS) {
+    loginAttempts.set(key, { first: now, count: 1 });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function matchStaffAccount(accounts, identifier) {
+  const needle = String(identifier || '').trim().toLowerCase();
+  if (!needle) return null;
+  return accounts.find((a) => {
+    const keys = [a.id, a.email, a.name, String(a.name || '').replace(/\s*\(.*\)\s*$/, '')];
+    return keys.some((k) => k && String(k).trim().toLowerCase() === needle);
+  }) || null;
+}
+
+function secureEquals(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 route('POST', '/api/auth/login', async (req, res) => {
   const body = await readJson(req);
-  const { accountId, pin } = body || {};
-  const state = getStateOrThrow();
-  const account = (state.staffAccounts || []).find((a) => a.id === accountId);
-  if (!account || String(pin || '').trim() !== String(account.pin)) {
-    return sendJson(res, 401, { error: 'Incorrect PIN' });
+  const identifier = body?.identifier ?? body?.email ?? body?.accountId ?? '';
+  const credential = body?.pin ?? body?.password ?? '';
+  if (!String(identifier).trim() || !String(credential).trim()) {
+    return sendJson(res, 400, { error: 'Enter your email / staff ID and PIN to sign in' });
   }
-  const token = crypto.randomUUID();
+  const throttleKey = loginThrottleKey(req, identifier);
+  if (loginBlocked(throttleKey)) {
+    return sendJson(res, 429, { error: 'Too many failed sign-in attempts. Please wait a few minutes and try again.' });
+  }
+  const state = getStateOrThrow();
+  const account = matchStaffAccount(state.staffAccounts || [], identifier);
+  if (!account || !account.pin || !secureEquals(String(credential).trim(), String(account.pin))) {
+    recordLoginFailure(throttleKey);
+    return sendJson(res, 401, { error: 'Incorrect email or PIN' });
+  }
+  loginAttempts.delete(throttleKey);
+  const token = crypto.randomBytes(32).toString('hex');
   store.createSession(token, account.id, account.role);
   sendJson(res, 200, {
     token,
-    user: { id: account.id, name: account.name, role: account.role, signedInAt: Date.now() }
+    user: {
+      id: account.id,
+      name: account.name,
+      role: account.role,
+      email: account.email || '',
+      signedInAt: Date.now()
+    },
+    state: publicState(state)
+  });
+});
+
+route('GET', '/api/auth/me', async (req, res) => {
+  const session = requireAuth(req);
+  const state = getStateOrThrow();
+  const account = (state.staffAccounts || []).find((a) => a.id === session.staffId);
+  if (!account) return sendJson(res, 401, { error: 'Session account not found' });
+  sendJson(res, 200, {
+    user: {
+      id: account.id,
+      name: account.name,
+      role: account.role,
+      email: account.email || '',
+      signedInAt: Date.parse(session.createdAt) || Date.now()
+    }
   });
 });
 
 route('POST', '/api/auth/logout', async (req, res) => {
   const body = await readJson(req);
-  const token = body?.token || req.headers['x-session-token'];
+  const token = getAuthToken(req, body);
   if (token) store.deleteSession(token);
   sendJson(res, 200, { ok: true });
 });
 
 route('POST', '/api/orders', async (req, res) => {
+  requireAuth(req);
   const body = await readJson(req);
   const state = getStateOrThrow();
+  // Idempotent checkout: a retried/double-submitted request returns the original order.
+  if (body.clientRequestId) {
+    const existing = (state.orders || []).find((o) => o.clientRequestId === body.clientRequestId);
+    if (existing) {
+      return sendJson(res, 200, { order: existing, jobs: [], state: publicState(state), duplicate: true });
+    }
+  }
   const { rest, order: draftOrder, table, customer, print } = normalizeDraft(state, body);
   const orderNum = nextOrderNumber(state);
   const invoiceNum = nextInvoiceNumber(state);
+  const isPaid = draftOrder.paymentStatus === 'Paid';
+
+  if (isPaid && draftOrder.paymentMethod === 'Cash') {
+    const received = Number(draftOrder.cashReceived);
+    if (!Number.isFinite(received) || received + 0.005 < draftOrder.total) {
+      return sendJson(res, 400, { error: 'Cash received is less than the bill total' });
+    }
+    draftOrder.cashReceived = round2(received);
+    draftOrder.changeDue = round2(received - draftOrder.total);
+  }
+  if (isPaid && draftOrder.paymentMethod === 'Split (UPI + Cash)') {
+    const cashPart = Number(draftOrder.splitCash || 0);
+    const upiPart = Number(draftOrder.splitUpi || 0);
+    if (!Number.isFinite(cashPart) || !Number.isFinite(upiPart) || cashPart < 0 || upiPart < 0 || Math.abs(round2(cashPart + upiPart) - draftOrder.total) > 0.01) {
+      return sendJson(res, 400, { error: 'Split amounts must add up to the bill total' });
+    }
+    draftOrder.splitPayment = `Cash ₹${cashPart.toFixed(2)} + UPI ₹${upiPart.toFixed(2)}`;
+  }
 
   const order = {
     ...draftOrder,
@@ -430,9 +621,11 @@ route('POST', '/api/orders', async (req, res) => {
     invoiceNo: `INV-${new Date().getFullYear()}-${invoiceNum}`,
     kotNo: `KOT-${orderNum}`,
     restaurantId: rest.id,
+    clientRequestId: body.clientRequestId || undefined,
     createdAt: Date.now(),
     date: istDate(),
     time: istTime(),
+    paidAt: isPaid ? new Date().toISOString() : undefined,
     stockDeducted: false
   };
 
@@ -444,18 +637,19 @@ route('POST', '/api/orders', async (req, res) => {
     table.orderId = order.id;
   }
 
-  if (customer && order.paymentStatus === 'Paid') {
+  if (customer && isPaid) {
     customer.visits = Number(customer.visits || 0) + 1;
     customer.totalSpend = round2(Number(customer.totalSpend || 0) + order.total);
     customer.points = Number(customer.points || 0) + Math.floor(order.total / 20);
     customer.lastVisit = istDate();
+    order.customerCounted = true;
   }
 
   state.notifications = state.notifications || [];
   state.notifications.unshift({
     id: store.makeId('NOT'),
     title: `New POS Order ${order.id}`,
-    message: `${order.tableName} • ${order.items.length} items (₹${order.total}) sent to KDS`,
+    message: `${order.tableName} • ${order.items.length} items (₹${order.total}) ${isPaid ? 'paid' : 'sent to KDS'}`,
     time: 'Just now',
     type: 'order',
     read: false
@@ -463,31 +657,130 @@ route('POST', '/api/orders', async (req, res) => {
 
   store.setState(state);
   const jobs = await createJobsForOrder({ rest, order, print });
-  sendJson(res, 201, { order, jobs, state });
+  sendJson(res, 201, { order, jobs, state: publicState(state) });
+});
+
+route('POST', '/api/orders/:id/settle', async (req, res, { params }) => {
+  requireAuth(req);
+  const body = await readJson(req);
+  const state = getStateOrThrow();
+  const order = (state.orders || []).find((o) => o.id === params.id);
+  if (!order) return sendJson(res, 404, { error: 'Order not found' });
+  const rest = findRestaurant(state, order.restaurantId || body.restaurantId);
+  if (!rest) return sendJson(res, 400, { error: 'Restaurant not found' });
+  if (order.status === 'CANCELLED') return sendJson(res, 409, { error: 'Cancelled orders cannot be settled' });
+  if (order.paymentStatus === 'Paid') return sendJson(res, 409, { error: 'Order is already paid' });
+
+  const method = String(body.paymentMethod || 'Cash');
+  const total = round2(Number(order.total || 0));
+  let cashReceived;
+  let changeDue = 0;
+  let splitPayment = '';
+  if (method === 'Cash') {
+    const received = Number(body.cashReceived);
+    if (!Number.isFinite(received) || received + 0.005 < total) {
+      return sendJson(res, 400, { error: 'Cash received is less than the bill total' });
+    }
+    cashReceived = round2(received);
+    changeDue = round2(received - total);
+  } else if (method === 'Split (UPI + Cash)') {
+    const cashPart = round2(Number(body.splitCash || 0));
+    const upiPart = round2(Number(body.splitUpi || 0));
+    if (cashPart < 0 || upiPart < 0 || Math.abs(round2(cashPart + upiPart) - total) > 0.01) {
+      return sendJson(res, 400, { error: 'Split amounts must add up to the bill total' });
+    }
+    splitPayment = `Cash ₹${cashPart.toFixed(2)} + UPI ₹${upiPart.toFixed(2)}`;
+  }
+
+  order.paymentStatus = 'Paid';
+  order.paymentMethod = method;
+  if (cashReceived !== undefined) {
+    order.cashReceived = cashReceived;
+    order.changeDue = changeDue;
+  } else {
+    delete order.cashReceived;
+    delete order.changeDue;
+  }
+  order.splitPayment = splitPayment;
+  order.paidAt = new Date().toISOString();
+
+  if (body.complete !== false) {
+    order.status = 'COMPLETED';
+    if (order.tableId) {
+      const tbl = (state.tables || []).find((t) => t.id === order.tableId);
+      if (tbl && tbl.orderId === order.id) {
+        tbl.status = 'Cleaning';
+        tbl.orderId = null;
+      }
+    }
+    deductInventoryForOrder(state, order);
+  }
+
+  if (order.customerId && !order.customerCounted) {
+    const cust = (state.customers || []).find((c) => c.id === order.customerId);
+    if (cust) {
+      cust.visits = Number(cust.visits || 0) + 1;
+      cust.totalSpend = round2(Number(cust.totalSpend || 0) + total);
+      cust.points = Number(cust.points || 0) + Math.floor(total / 20);
+      cust.lastVisit = istDate();
+    }
+    order.customerCounted = true;
+  }
+
+  state.notifications = state.notifications || [];
+  state.notifications.unshift({
+    id: store.makeId('NOT'),
+    title: `Payment received ${order.id}`,
+    message: `${order.tableName} settled via ${method} · ₹${total}`,
+    time: 'Just now',
+    type: 'order',
+    read: false
+  });
+
+  store.setState(state);
+  const jobs = await createJobsForOrder({ rest, order, print: body.print || {} });
+  sendJson(res, 200, { order, jobs, state: publicState(state) });
 });
 
 route('POST', '/api/public/bookings', async (req, res) => {
   const body = await readJson(req);
   const state = getStateOrThrow();
   const rest = findRestaurant(state, body.restaurantId);
+  if (!rest) return sendJson(res, 400, { error: 'Restaurant not found' });
+  const customerName = String(body.customerName || '').trim();
+  const phone = String(body.phone || '').trim();
+  if (!customerName || !phone) {
+    return sendJson(res, 400, { error: 'Name and phone are required' });
+  }
+  const date = body.date || istDate();
+  const timeSlot = body.timeSlot || '08:00 PM';
+  const guests = Math.max(1, Number(body.guests || 2));
+  const preference = body.preference || 'Any';
+  const duplicate = (state.bookings || []).find((b) => b.phone === phone && b.date === date && b.timeSlot === timeSlot && !['Cancelled', 'Rejected'].includes(b.status));
+  if (duplicate) {
+    return sendJson(res, 409, { error: `You already have booking ${duplicate.id} for ${date} at ${timeSlot}`, existing: duplicate });
+  }
+  const busyTableIds = new Set((state.bookings || [])
+    .filter((b) => b.date === date && b.timeSlot === timeSlot && ['Confirmed', 'Arrived'].includes(b.status) && b.tableId)
+    .map((b) => b.tableId));
+  const tables = state.tables || [];
+  const candidate = tables.find((t) => !busyTableIds.has(t.id) && t.capacity >= guests && t.zone === preference)
+    || tables.find((t) => !busyTableIds.has(t.id) && t.capacity >= guests);
   const booking = {
     id: `BK-${Math.floor(8000 + Math.random() * 1900)}`,
     restaurantId: rest.id,
-    customerName: String(body.customerName || '').trim(),
-    phone: String(body.phone || '').trim(),
+    customerName,
+    phone,
     email: String(body.email || '').trim(),
-    date: body.date || istDate(),
-    timeSlot: body.timeSlot || '08:00 PM',
-    guests: Math.max(1, Number(body.guests || 2)),
-    preference: body.preference || 'Any',
-    tableId: '',
+    date,
+    timeSlot,
+    guests,
+    preference,
+    tableId: candidate ? candidate.id : '',
     status: 'Pending',
-    notes: body.notes || '',
+    notes: String(body.notes || '').trim(),
     createdAt: Date.now()
   };
-  if (!booking.customerName || !booking.phone) {
-    return sendJson(res, 400, { error: 'Name and phone are required' });
-  }
   state.bookings = state.bookings || [];
   state.bookings.unshift(booking);
   state.notifications = state.notifications || [];
@@ -500,7 +793,127 @@ route('POST', '/api/public/bookings', async (req, res) => {
     read: false
   });
   store.setState(state);
-  sendJson(res, 201, { booking, state });
+  sendJson(res, 201, { booking, state: publicState(state) });
+});
+
+route('PATCH', '/api/public/bookings/:id', async (req, res, { params }) => {
+  const body = await readJson(req);
+  const state = getStateOrThrow();
+  const wanted = String(params.id || '').trim().toUpperCase();
+  const booking = (state.bookings || []).find((b) => String(b.id || '').toUpperCase() === wanted);
+  if (!booking) return sendJson(res, 404, { error: 'Booking not found' });
+  if (['Cancelled', 'Rejected', 'Completed'].includes(booking.status)) {
+    return sendJson(res, 409, { error: `Booking ${booking.id} is already ${String(booking.status).toLowerCase()} and cannot be changed` });
+  }
+  if (body.status === 'Cancelled') {
+    booking.status = 'Cancelled';
+    if (booking.tableId) {
+      const tbl = (state.tables || []).find((t) => t.id === booking.tableId);
+      if (tbl && tbl.status === 'Reserved') tbl.status = 'Available';
+    }
+  } else if (body.timeSlot) {
+    const nextSlot = String(body.timeSlot).trim().slice(0, 16);
+    if (!nextSlot) return sendJson(res, 400, { error: 'Choose a valid time slot' });
+    const busyTableIds = new Set((state.bookings || [])
+      .filter((b) => b.id !== booking.id && b.date === booking.date && b.timeSlot === nextSlot && ['Confirmed', 'Arrived'].includes(b.status) && b.tableId)
+      .map((b) => b.tableId));
+    booking.previousTimeSlot = booking.timeSlot;
+    booking.timeSlot = nextSlot;
+    if (booking.status === 'Confirmed') booking.status = 'Pending';
+    if (booking.tableId && busyTableIds.has(booking.tableId)) {
+      const tables = state.tables || [];
+      const candidate = tables.find((t) => !busyTableIds.has(t.id) && t.capacity >= booking.guests && t.zone === booking.preference)
+        || tables.find((t) => !busyTableIds.has(t.id) && t.capacity >= booking.guests);
+      booking.tableId = candidate ? candidate.id : '';
+    }
+    state.notifications = state.notifications || [];
+    state.notifications.unshift({
+      id: store.makeId('NOT'),
+      title: 'Reservation Rescheduled',
+      message: `${booking.customerName} moved ${booking.id} to ${nextSlot} on ${booking.date}.`,
+      time: 'Just now',
+      type: 'booking',
+      read: false
+    });
+  } else {
+    return sendJson(res, 400, { error: 'Nothing to update' });
+  }
+  store.setState(state);
+  sendJson(res, 200, { booking, state: publicState(state) });
+});
+
+route('POST', '/api/public/qr-orders', async (req, res) => {
+  const body = await readJson(req);
+  const state = getStateOrThrow();
+  const rest = findRestaurant(state, body.restaurantId);
+  if (!rest) return sendJson(res, 400, { error: 'Restaurant not found' });
+  const table = (state.tables || []).find((t) => t.id === body.tableId) || null;
+  const rawItems = Array.isArray(body.items) ? body.items : [];
+  if (!rawItems.length) return sendJson(res, 400, { error: 'Add at least one item before placing the order' });
+  const items = [];
+  for (const raw of rawItems) {
+    const menuItem = (state.menu || []).find((m) => m.id === raw.menuId || m.name === raw.name);
+    if (!menuItem || menuItem.available === false) {
+      return sendJson(res, 400, { error: `Item "${raw.name || raw.menuId || 'Unknown'}" is not available` });
+    }
+    if (menuItem.restaurantId && menuItem.restaurantId !== rest.id) {
+      return sendJson(res, 400, { error: `Item "${menuItem.name}" is not on this outlet's menu` });
+    }
+    items.push({
+      menuId: menuItem.id,
+      name: menuItem.name,
+      qty: Math.max(1, Math.min(50, Math.floor(Number(raw.qty || 1)))),
+      price: Number(menuItem.price || 0),
+      isVeg: !!menuItem.isVeg,
+      variant: 'Standard',
+      addons: [],
+      note: 'Self QR Order'
+    });
+  }
+  const draft = {
+    orderType: 'DINE_IN',
+    source: 'QR_ORDER',
+    tableId: table ? table.id : null,
+    customerName: `QR Guest (${table ? table.name : 'Table'})`,
+    customerPhone: '+91 98000 11223',
+    paymentStatus: 'Pending',
+    paymentMethod: body.paymentMethod === 'upi' ? 'UPI' : 'Pay at Counter',
+    items
+  };
+  const { order: draftOrder, table: resolvedTable } = normalizeDraft(state, { restaurantId: rest.id, draft });
+  const orderNum = nextOrderNumber(state);
+  const invoiceNum = nextInvoiceNumber(state);
+  const order = {
+    ...draftOrder,
+    id: `ORD-${orderNum}`,
+    invoiceNo: `INV-${new Date().getFullYear()}-${invoiceNum}`,
+    kotNo: `KOT-${orderNum}`,
+    restaurantId: rest.id,
+    status: 'NEW',
+    createdAt: Date.now(),
+    date: istDate(),
+    time: istTime(),
+    stockDeducted: false
+  };
+  state.orders = state.orders || [];
+  state.orders.unshift(order);
+  if (resolvedTable) {
+    resolvedTable.status = 'Occupied';
+    resolvedTable.orderId = order.id;
+  }
+  state.notifications = state.notifications || [];
+  state.notifications.unshift({
+    id: store.makeId('NOT'),
+    title: `New QR Order ${order.id}`,
+    message: `Table ${order.tableName} placed order (₹${order.total}) via QR Menu`,
+    time: 'Just now',
+    type: 'order',
+    read: false
+  });
+  store.setState(state);
+  const autoKot = rest.printSettings?.autoPrintKot !== false;
+  const jobs = await createJobsForOrder({ rest, order, print: { bill: false, kot: autoKot } });
+  sendJson(res, 201, { order, jobs, state: publicState(state) });
 });
 
 route('POST', '/api/public/reviews', async (req, res) => {
@@ -522,10 +935,11 @@ route('POST', '/api/public/reviews', async (req, res) => {
   state.reviews = state.reviews || [];
   state.reviews.unshift(review);
   store.setState(state);
-  sendJson(res, 201, { review, state });
+  sendJson(res, 201, { review, state: publicState(state) });
 });
 
 route('GET', '/api/print-jobs', async (req, res, { query }) => {
+  requireAuth(req);
   const restaurantId = query.get('restaurantId') || undefined;
   const limit = Number(query.get('limit') || 60);
   const state = store.getState()?.data || null;
@@ -537,6 +951,7 @@ route('GET', '/api/print-jobs', async (req, res, { query }) => {
 });
 
 route('POST', '/api/print-jobs', async (req, res) => {
+  requireAuth(req);
   const body = await readJson(req);
   const state = getStateOrThrow();
   const rest = findRestaurant(state, body.restaurantId);
@@ -590,6 +1005,7 @@ route('POST', '/api/print-jobs', async (req, res) => {
 });
 
 route('POST', '/api/print-jobs/:id/retry', async (req, res, { params }) => {
+  requireAuth(req);
   const state = getStateOrThrow();
   const job = store.getPrintJob(params.id);
   if (!job) return sendJson(res, 404, { error: 'Print job not found' });
@@ -608,6 +1024,7 @@ route('POST', '/api/print-jobs/:id/retry', async (req, res, { params }) => {
 });
 
 route('PATCH', '/api/print-jobs/:id', async (req, res, { params }) => {
+  requireAuth(req);
   const body = await readJson(req);
   const job = store.getPrintJob(params.id);
   if (!job) return sendJson(res, 404, { error: 'Print job not found' });
@@ -622,11 +1039,13 @@ route('PATCH', '/api/print-jobs/:id', async (req, res, { params }) => {
 });
 
 route('DELETE', '/api/print-jobs', async (req, res, { query }) => {
+  requireAuth(req);
   store.clearPrintJobs(query.get('restaurantId') || undefined);
   sendJson(res, 200, { ok: true });
 });
 
 route('POST', '/api/printers/test', async (req, res) => {
+  requireAuth(req);
   const body = await readJson(req);
   const state = getStateOrThrow();
   const rest = findRestaurant(state, body.restaurantId);
@@ -662,7 +1081,7 @@ route('POST', '/api/printers/test', async (req, res) => {
     attempts: result.attempts,
     printedAt: result.printedAt || null
   });
-  sendJson(res, 201, { job: updated, printer: getPrintSettings(rest), state });
+  sendJson(res, 201, { job: updated, printer: getPrintSettings(rest), state: publicState(state) });
 });
 
 // ---------------------------------------------------------------------------

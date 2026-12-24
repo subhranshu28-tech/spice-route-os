@@ -170,6 +170,24 @@ function deleteSession(token) {
   db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }
 
+function getSession(token) {
+  if (!token) return null;
+  const row = db.prepare('SELECT token, staff_id, role, created_at FROM sessions WHERE token = ?').get(token);
+  if (!row) return null;
+  const created = Date.parse(row.created_at);
+  const maxAgeMs = 30 * 24 * 60 * 60 * 1000;
+  if (!Number.isFinite(created) || Date.now() - created > maxAgeMs) {
+    deleteSession(token);
+    return null;
+  }
+  return {
+    token: row.token,
+    staffId: row.staff_id,
+    role: row.role,
+    createdAt: row.created_at
+  };
+}
+
 module.exports = {
   db,
   DB_PATH,
@@ -183,5 +201,6 @@ module.exports = {
   clearPrintJobs,
   createSession,
   deleteSession,
+  getSession,
   makeId
 };
