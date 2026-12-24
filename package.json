@@ -10,7 +10,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "test": "node --test test/server.test.js",
-    "build": "rm -rf dist && mkdir -p dist && cp index.html dist/index.html && cp -r assets dist/assets 2>/dev/null || true && cp favicon.svg dist/favicon.svg 2>/dev/null || true && cp .nojekyll dist/.nojekyll 2>/dev/null || true",
+    "build": "rm -rf dist && mkdir -p dist && cp index.html dist/index.html && cp og-image.png dist/og-image.png && cp -r assets dist/assets 2>/dev/null || true && cp favicon.svg dist/favicon.svg 2>/dev/null || true && cp .nojekyll dist/.nojekyll 2>/dev/null || true",
     "preview": "PORT=4173 node server/index.js",
     "deploy": "bash scripts/publish-pages.sh"
   }

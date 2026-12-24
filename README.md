@@ -8,10 +8,12 @@ A polished, single-file restaurant operations demo built from the uploaded **Age
 
 ## What's inside
 
-- **22 admin modules** grouped into Command & SaaS, Front of House & POS, Reservations & Digital, Catalog & Supply Chain, People & CRM, and Finance & Configuration.
+- **22 admin modules** grouped into Command & SaaS, Front of House & POS, Reservations & Digital, Catalog & Supply Chain, People & CRM, and Finance & Configuration, plus a **Link Preview Page** (`#links`) in the sidebar.
 - **Public customer experiences (persisted via public APIs)**
   - Table reservation microsite (`#booking`) with live table availability, booking confirmation, booking lookup by ID, reschedule (+1 hr) / cancel and guest reviews.
-  - Table QR menu (`#qr/T-04`) with cart, dine-in order placement (server-priced from the menu), payment choice, automatic KOT job and guest feedback.
+  - Table QR menu (`#qr/T-04`) with cart, dine-in order placement (server-priced from the menu), payment choice, automatic KOT job and guest feedback. Table QR codes encode the real live URL (`#qr/<tableId>`).
+  - **Link Preview Page (`#links`, alias `#preview`)** — a link-in-bio style guest hub showing WhatsApp-style link preview cards for the booking link and table QR menu (with a table selector), a live QR pass, one-tap copy/share actions (`navigator.share` + clipboard fallback), reviews/directions/call quick links, signature menu preview and guest reviews. Open to guests without signing in; staff also reach it from the sidebar and admin quick actions.
+  - **Rich social link previews** — Open Graph + Twitter Card metadata and a 1200×630 `og-image.png` in the page head so shared links render a preview card on WhatsApp, X, LinkedIn, Slack and more.
   - Public pages show a **Staff Sign In** action for guests; signed-in staff see a return-to-admin action.
 - **Role-based staff access & login page**
   - Dedicated full-screen login page with email/staff ID + PIN, show/hide PIN, inline error messages and one-click demo account autofill.
@@ -118,8 +120,8 @@ This builds `dist/`, pushes it to the `gh-pages` branch and GitHub Pages serves 
 - `server/db.js` — SQLite storage (`app_state`, `print_jobs`, `sessions`) via `node:sqlite`.
 - `server/printer.js` · `server/escpos.js` — network ESC/POS printing and 80mm/58mm thermal bill/KOT builders.
 - `test/server.test.js` — `node:test` API + print queue tests (`npm test`).
-- `favicon.svg` — app icon.
-- `scripts/publish-pages.sh` — build + force-publish `dist/` to `gh-pages`.
+- `favicon.svg` · `og-image.png` — app icon and 1200×630 social link-preview card (source: `scripts/og-card.html`).
+- `scripts/publish-pages.sh` · `scripts/og-card.html` — build + force-publish `dist/` to `gh-pages`, and the social preview card source.
 
 ## Demo / production notes
 

@@ -5,6 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spice Route OS — Restaurant Management, POS Billing & Thermal Printing</title>
   <meta name="description" content="Spice Route OS — restaurant POS, QR table ordering, kitchen display, reservations, inventory, reviews, role-based staff access, GST billing and thermal 80mm/58mm receipt & KOT printing." />
+  <meta name="theme-color" content="#1A1411" />
+  <link rel="canonical" href="https://subhranshu28-tech.github.io/spice-route-os/" />
+  <!-- Social link preview (Open Graph + Twitter Card) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Spice Route OS" />
+  <meta property="og:title" content="Spice Route OS — Restaurant POS, QR Ordering & Thermal Billing" />
+  <meta property="og:description" content="Run your restaurant from one place: GST billing with 80mm/58mm thermal bills & KOT, QR table ordering, kitchen display, table reservations, inventory, CRM, reviews and secure staff logins. Book a table, preview shareable guest links and explore the live demo." />
+  <meta property="og:url" content="https://subhranshu28-tech.github.io/spice-route-os/" />
+  <meta property="og:image" content="https://subhranshu28-tech.github.io/spice-route-os/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Spice Route OS restaurant billing, QR ordering and link preview page" />
+  <meta property="og:locale" content="en_IN" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Spice Route OS — Restaurant POS, QR Ordering & Thermal Billing" />
+  <meta name="twitter:description" content="Restaurant POS with GST bills & KOT, QR table ordering, reservations, link previews, role-based staff access and a zero-dependency Node.js + SQLite backend." />
+  <meta name="twitter:image" content="https://subhranshu28-tech.github.io/spice-route-os/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <!-- Google Fonts: Plus Jakarta Sans, Fraunces & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -318,11 +336,12 @@
 
       return {
         ui: {
-          mode: 'ADMIN', // 'ADMIN' | 'PUBLIC_BOOKING' | 'QR_MENU'
-          activeModule: 'dashboard', // 22 module IDs
+          mode: 'ADMIN', // 'ADMIN' | 'LOGIN' | 'PUBLIC_BOOKING' | 'QR_MENU' | 'LINK_HUB'
+          activeModule: 'dashboard', // 23 module IDs
           sidebarOpen: false,
           activeRestaurantId: 'REST-101',
           qrTableId: 'T-04',
+          linkHubTableId: 'T-04',
           pos: {
             category: 'All',
             search: '',
@@ -966,6 +985,7 @@
       if (!STATE.ui.qrCategory) STATE.ui.qrCategory = 'All';
       if (!STATE.ui.qrDiet) STATE.ui.qrDiet = 'ALL';
       if (!STATE.ui.qrPaymentMethod) STATE.ui.qrPaymentMethod = 'counter';
+      if (!STATE.ui.linkHubTableId) STATE.ui.linkHubTableId = STATE.ui.qrTableId || 'T-04';
       if (STATE.ui.publicBookingConfirmation === undefined) STATE.ui.publicBookingConfirmation = null;
       if (STATE.ui.qrOrderSuccess === undefined) STATE.ui.qrOrderSuccess = null;
       if (!Array.isArray(STATE.restaurants) || !STATE.restaurants.length) STATE.restaurants = seed.restaurants;
@@ -1056,7 +1076,7 @@
       // A persisted session is never trusted until the backend re-verifies the token.
       STATE.staffSession = null;
       const bootHash = (location.hash || '').replace(/^#/, '');
-      const wantsPublic = bootHash === 'booking' || bootHash.startsWith('qr/');
+      const wantsPublic = bootHash === 'booking' || bootHash === 'links' || bootHash === 'preview' || bootHash.startsWith('qr/');
       let authed = false;
 
       if (API_BASE !== null) {
@@ -1673,11 +1693,24 @@
       renderApp();
     }
 
+    function openLinkHub(pushHash = true) {
+      STATE.ui.mode = 'LINK_HUB';
+      if (!STATE.ui.linkHubTableId) STATE.ui.linkHubTableId = STATE.ui.qrTableId || 'T-04';
+      if (pushHash && location.hash !== '#links') location.hash = '#links';
+      saveState();
+      renderApp();
+    }
+
     function applyHashRoute() {
       const h = (location.hash || '').replace(/^#/, '');
       if (h === 'booking') {
         STATE.ui.mode = 'PUBLIC_BOOKING';
         STATE.ui.publicBookingConfirmation = null;
+        return;
+      }
+      if (h === 'links' || h === 'preview') {
+        STATE.ui.mode = 'LINK_HUB';
+        if (!STATE.ui.linkHubTableId) STATE.ui.linkHubTableId = STATE.ui.qrTableId || 'T-04';
         return;
       }
       if (h.startsWith('qr/')) {
@@ -1692,7 +1725,7 @@
         return;
       }
       if (h === '' || h === 'admin') {
-        if (['PUBLIC_BOOKING', 'QR_MENU', 'LOGIN'].includes(STATE.ui.mode)) {
+        if (['PUBLIC_BOOKING', 'QR_MENU', 'LINK_HUB', 'LOGIN'].includes(STATE.ui.mode)) {
           STATE.ui.mode = currentRole() ? 'ADMIN' : 'LOGIN';
         }
         if (!currentRole()) STATE.ui.mode = 'LOGIN';
@@ -1735,6 +1768,7 @@
         items: [
           { id: 'bookings', label: 'Table Bookings', icon: 'fa-calendar-check', countKey: 'pendingBookings' },
           { id: 'public_site', label: 'Customer Booking Site', icon: 'fa-globe', externalView: true },
+          { id: 'link_preview', label: 'Link Preview Page', icon: 'fa-link', externalView: true },
           { id: 'qr_ordering', label: 'QR Code Ordering', icon: 'fa-qrcode' }
         ]
       },
@@ -1804,6 +1838,12 @@
         return;
       }
 
+      if (STATE.ui.mode === 'LINK_HUB') {
+        root.innerHTML = renderPublicLinkHub();
+        runPublicPostRender();
+        return;
+      }
+
       if (!currentRole()) {
         STATE.ui.mode = 'LOGIN';
         root.innerHTML = renderLoginPage();
@@ -1869,8 +1909,9 @@
                     ${group.items.map(item => {
                       const isActive = activeMod === item.id;
                       const countVal = item.countKey ? counts[item.countKey] : 0;
-                      const locked = !item.externalView && !canAccessModule(item.id);
-                      const clickHandler = item.externalView ? `openPublicBookingSite()` : `navigateTo('${item.id}')`;
+                      const publicAction = item.id === 'link_preview' ? 'openLinkHub()' : item.externalView ? 'openPublicBookingSite()' : null;
+                      const locked = !publicAction && !canAccessModule(item.id);
+                      const clickHandler = publicAction || `navigateTo('${item.id}')`;
                       return `
                         <button onclick="${clickHandler}" class="sidebar-nav-item w-full flex items-center justify-between px-3 py-2 rounded-xl text-[12.5px] font-medium transition-all ${isActive ? 'sidebar-nav-active text-white font-semibold' : locked ? 'text-stone-600 hover:bg-white/[0.03]' : 'text-stone-300 hover:bg-white/[0.06] hover:text-white'}" title="${locked ? 'Not available for your role' : item.label}">
                           <span class="flex items-center gap-2.5 truncate">
@@ -1962,6 +2003,9 @@
                 <button onclick="openQrOrderingSite('T-04')" class="hidden xl:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-stone-900/[0.04] hover:bg-stone-900/[0.08] text-stone-700 text-xs font-semibold transition whitespace-nowrap">
                   <i class="fa-solid fa-mobile-screen"></i> QR Menu
                 </button>
+                <button onclick="openLinkHub()" id="admin-link-preview-btn" class="hidden xl:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-stone-900/[0.04] hover:bg-stone-900/[0.08] text-stone-700 text-xs font-semibold transition whitespace-nowrap">
+                  <i class="fa-solid fa-link"></i> Link Preview
+                </button>
                 <button onclick="navigateTo('notifications')" class="relative p-2.5 rounded-xl border border-stone-200 bg-white text-stone-600 hover:border-orange-300 transition">
                   <i class="fa-regular fa-bell"></i>
                   ${counts.unreadNotifs > 0 ? `<span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-orange-600 text-white text-[10px] font-bold flex items-center justify-center">${counts.unreadNotifs}</span>` : ''}
@@ -2039,7 +2083,9 @@
       if (id === 'qr_ordering') renderTableQrCodes();
     }
 
-    function runPublicPostRender() { /* public microsites have no post-render charts */ }
+    function runPublicPostRender() {
+      if (STATE.ui.mode === 'LINK_HUB') renderLinkHubQr();
+    }
 
     // =====================================================================
     // MODULE 1: SUPER ADMIN SAAS DASHBOARD
@@ -4842,6 +4888,9 @@
               }).join('')}
             </div>
             <div class="flex items-center gap-2 shrink-0">
+              <button onclick="openLinkHub()" class="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold">
+                <i class="fa-solid fa-link mr-1.5"></i> Link Preview Page
+              </button>
               <button onclick="openPublicBookingSite()" class="px-3.5 py-2 rounded-xl bg-navy-900 hover:bg-stone-800 text-white text-xs font-bold">
                 <i class="fa-solid fa-globe mr-1.5"></i> Launch Public Booking Site
               </button>
@@ -4955,6 +5004,456 @@
     }
 
     // =====================================================================
+    // PUBLIC LINK PREVIEW / SHARE HUB (#links)
+    // =====================================================================
+    function publicBaseUrl() {
+      if (typeof location === 'undefined') return '';
+      if (location.protocol === 'file:') return location.href.split('#')[0].split('?')[0];
+      return `${location.origin}${location.pathname}`;
+    }
+
+    function currentLinkHubTableId() {
+      const rest = getActiveRestaurant();
+      const tables = (STATE.tables || []).filter(t => !t.restaurantId || t.restaurantId === rest.id);
+      const preferred = STATE.ui.linkHubTableId || STATE.ui.qrTableId;
+      const found = tables.find(t => t.id === preferred) || tables[0];
+      return found ? found.id : (preferred || 'T-04');
+    }
+
+    function buildPublicLink(kind, opts = {}) {
+      const base = publicBaseUrl();
+      if (kind === 'booking') return { kind, hash: '#booking', url: `${base}#booking` };
+      if (kind === 'qr') {
+        const tableId = String(opts.tableId || currentLinkHubTableId());
+        return {
+          kind,
+          tableId,
+          hash: `#qr/${encodeURIComponent(tableId)}`,
+          url: `${base}#qr/${encodeURIComponent(tableId)}`
+        };
+      }
+      return { kind: 'links', hash: '#links', url: `${base}#links` };
+    }
+
+    async function copyTextToClipboard(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch (e) { /* fall through to legacy copy */ }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.left = '-1000px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    async function copyLinkText(url, btn, label) {
+      const ok = await copyTextToClipboard(url);
+      if (!ok) {
+        showToast(`Copy blocked by browser — link: ${url}`, 'warning');
+        return false;
+      }
+      showToast(`${label || 'Link'} copied!`, 'success');
+      if (btn) {
+        const original = btn.innerHTML;
+        btn.innerHTML = '<i class="fa-solid fa-check mr-1.5"></i>Copied!';
+        setTimeout(() => { if (btn.isConnected) btn.innerHTML = original; }, 1600);
+      }
+      return true;
+    }
+
+    async function copyPublicLink(kind, opts = {}, btn) {
+      const resolved = kind === 'qr' && !opts.tableId
+        ? { ...opts, tableId: currentLinkHubTableId() }
+        : opts;
+      const url = buildPublicLink(kind, resolved).url;
+      const label = kind === 'booking' ? 'Booking link' : kind === 'qr' ? 'QR menu link' : 'Page link';
+      return copyLinkText(url, btn, label);
+    }
+
+    async function sharePublicLink(kind, opts = {}) {
+      const rest = getActiveRestaurant();
+      const resolved = kind === 'qr' && !opts.tableId
+        ? { ...opts, tableId: currentLinkHubTableId() }
+        : opts;
+      const link = buildPublicLink(kind, resolved);
+      const title = kind === 'booking'
+        ? `Reserve a Table at ${rest.name}`
+        : kind === 'qr'
+          ? `Order at Table ${link.tableId} · ${rest.name}`
+          : `${rest.name} — Bookings, Menu, Reviews & Directions`;
+      const text = kind === 'booking'
+        ? `Book your table at ${rest.name} — live slot availability, instant confirmation and zero booking fee.`
+        : kind === 'qr'
+          ? `Scan the menu and order straight from Table ${link.tableId} at ${rest.name}.`
+          : `All guest links for ${rest.name}: table reservations, QR menu ordering, reviews and directions.`;
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        try {
+          await navigator.share({ title, text, url: link.url });
+          return true;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return false;
+        }
+      }
+      return copyLinkText(link.url, null, kind === 'booking' ? 'Booking link' : kind === 'qr' ? 'QR menu link' : 'Page link');
+    }
+
+    function changeLinkHubTable(tableId) {
+      STATE.ui.linkHubTableId = tableId;
+      STATE.ui.qrTableId = tableId;
+      saveState();
+      renderApp();
+    }
+
+    function renderLinkHubQr() {
+      const box = document.getElementById('link-hub-qr');
+      if (!box || STATE.ui.mode !== 'LINK_HUB') return;
+      const tableId = currentLinkHubTableId();
+      const url = buildPublicLink('qr', { tableId }).url;
+      box.innerHTML = '';
+      if (typeof QRCode !== 'undefined') {
+        try {
+          new QRCode(box, {
+            text: url,
+            width: 118,
+            height: 118,
+            colorDark: '#1A1411',
+            colorLight: '#FFFFFF',
+            correctLevel: QRCode.CorrectLevel.M
+          });
+          return;
+        } catch (e) { /* fall back to showing URL */ }
+      }
+      box.innerHTML = `<div class="text-[9.5px] font-mono text-stone-600 break-all p-1">${esc(url)}</div>`;
+    }
+
+    function renderPublicLinkHub() {
+      const rest = getActiveRestaurant();
+      const allTables = (STATE.tables || []).filter(t => !t.restaurantId || t.restaurantId === rest.id);
+      const tableId = currentLinkHubTableId();
+      const selectedTable = allTables.find(t => t.id === tableId)
+        || allTables[0]
+        || { id: 'T-04', name: 'T-04', zone: 'Main Dining', capacity: 4, status: 'Available' };
+      const bookingUrl = buildPublicLink('booking').url;
+      const qrUrl = buildPublicLink('qr', { tableId }).url;
+      const hubUrl = buildPublicLink('links').url;
+      let linkHost = 'restaurant.local';
+      try { linkHost = new URL(bookingUrl).host || 'restaurant.local'; } catch (e) { /* ignore */ }
+      const menuItems = (STATE.menu || [])
+        .filter(m => m.available !== false && (!m.restaurantId || m.restaurantId === rest.id))
+        .slice(0, 4);
+      const publishedReviews = (STATE.reviews || []).filter(r => r.restaurantId === rest.id && r.status === 'Published');
+      const avgRating = publishedReviews.length
+        ? (publishedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / publishedReviews.length).toFixed(1)
+        : 'New';
+      const availableTables = allTables.filter(t => t.status === 'Available').length;
+      const mapsQuery = encodeURIComponent(`${rest.name || 'Restaurant'} ${rest.address || rest.city || ''}`.trim());
+      const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${mapsQuery}`;
+      const reviewUrl = rest.googleReviewUrl || mapsUrl;
+      const phoneDigits = String(rest.phone || '').replace(/[^\d+]/g, '');
+      const bookingPreviewTitle = `Reserve a Table at ${rest.name}`;
+      const qrPreviewTitle = `Order at Table ${tableId} • ${rest.name}`;
+      const selectedTableLabel = selectedTable.name || tableId;
+
+      const quickLinkClass = 'group flex items-center gap-3 p-3.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] hover:border-orange-400/30 transition';
+      const quickIconClass = 'w-10 h-10 rounded-xl flex items-center justify-center shrink-0 text-sm';
+
+      return `
+        <div class="min-h-screen bg-stone-950 text-stone-100 relative overflow-hidden font-sans">
+          <div class="pointer-events-none absolute -top-32 -right-24 w-[28rem] h-[28rem] rounded-full bg-orange-600/25 blur-3xl"></div>
+          <div class="pointer-events-none absolute top-1/3 -left-32 w-96 h-96 rounded-full bg-amber-500/10 blur-3xl"></div>
+
+          <!-- Public link page top bar -->
+          <div class="relative bg-orange-600 text-white px-4 py-2 text-xs flex items-center justify-between gap-3 sticky top-0 z-50 shadow-md">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="px-2 py-0.5 rounded bg-white/20 font-bold whitespace-nowrap">LINK PREVIEW PAGE</span>
+              <span class="truncate hidden sm:inline">Shareable guest links & social previews for <strong>${esc(rest.name)}</strong></span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              ${currentRole()
+                ? `<button onclick="navigateTo('dashboard')" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold">← Back to Restaurant OS Admin</button>`
+                : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
+            </div>
+          </div>
+
+          <main class="relative max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-6">
+            <!-- Restaurant profile card -->
+            <section class="rounded-[28px] border border-white/10 bg-white/[0.04] backdrop-blur-md p-6 sm:p-8 shadow-2xl">
+              <div class="flex flex-col sm:flex-row sm:items-center gap-5">
+                <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-orange-400 via-orange-500 to-orange-700 flex items-center justify-center text-white shadow-xl shadow-orange-700/30 ring-1 ring-white/20 shrink-0">
+                  <i class="fa-solid fa-fire-flame-curved text-2xl"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h1 class="font-serif text-2xl sm:text-3xl font-bold text-white leading-tight">${esc(rest.name)}</h1>
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[10px] font-bold">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Open · ${esc(rest.openingHours || '11:30 AM – 11:30 PM')}
+                    </span>
+                  </div>
+                  <p class="text-sm text-stone-300 mt-1">${esc(rest.tagline || '')}</p>
+                  <div class="flex flex-wrap items-center gap-2 mt-3 text-[11px] text-stone-400">
+                    <span class="inline-flex items-center gap-1"><i class="fa-solid fa-location-dot text-orange-400"></i> ${esc(rest.city || '')}</span>
+                    <span class="text-stone-700">•</span>
+                    <span class="inline-flex items-center gap-1"><i class="fa-solid fa-star text-amber-400"></i> ${publishedReviews.length ? `${avgRating} (${publishedReviews.length} reviews)` : 'New on Spice Route'}</span>
+                    <span class="text-stone-700">•</span>
+                    <span class="inline-flex items-center gap-1"><i class="fa-solid fa-chair text-orange-400"></i> ${availableTables} of ${allTables.length} tables open</span>
+                  </div>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-2 mt-5">
+                <button onclick="copyPublicLink('links', {}, this)" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-stone-950 text-xs font-extrabold transition">
+                  <i class="fa-solid fa-link"></i> Copy Page Link
+                </button>
+                <button onclick="sharePublicLink('links')" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-bold transition">
+                  <i class="fa-solid fa-share-nodes"></i> Share Page
+                </button>
+                <a href="#booking" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-stone-900 hover:bg-stone-100 text-xs font-extrabold transition">
+                  <i class="fa-solid fa-calendar-check"></i> Book a Table
+                </a>
+                <button onclick="openQrOrderingSite('${esc(tableId)}')" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-bold transition">
+                  <i class="fa-solid fa-qrcode"></i> Order at Table
+                </button>
+              </div>
+            </section>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <!-- Left: shareable link previews + all guest links -->
+              <div class="lg:col-span-7 space-y-6">
+                <section class="rounded-3xl border border-white/10 bg-white/[0.03] p-5 sm:p-6">
+                  <div class="flex items-start justify-between gap-3 mb-4">
+                    <div>
+                      <h2 class="font-serif text-xl font-bold text-white">Link Previews</h2>
+                      <p class="text-[11px] text-stone-400 mt-0.5">This is how your links appear when shared on WhatsApp, Instagram, SMS or email.</p>
+                    </div>
+                    <span class="hidden sm:inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-orange-300 bg-orange-500/10 border border-orange-400/20 px-2.5 py-1 rounded-full shrink-0">
+                      <i class="fa-solid fa-eye"></i> Live preview
+                    </span>
+                  </div>
+
+                  <!-- Booking link preview card -->
+                  <div class="rounded-2xl overflow-hidden bg-[#111B21] border border-white/10 shadow-xl mb-5">
+                    <div class="flex items-center gap-2.5 px-4 py-2.5 bg-[#202C33] text-[11px] text-stone-300">
+                      <span class="w-6 h-6 rounded-full bg-orange-500/25 text-orange-300 flex items-center justify-center"><i class="fa-solid fa-calendar-check text-[10px]"></i></span>
+                      <span class="font-semibold">Table Reservation Link</span>
+                      <span class="ml-auto font-mono text-[10px] text-stone-400">Booking site</span>
+                    </div>
+                    <div class="p-4">
+                      <div class="rounded-xl overflow-hidden border border-white/10 bg-[#1D2A31]">
+                        <div class="h-36 sm:h-40 bg-cover bg-center relative" style="background-image:url('${FOOD_IMG.biryani}');">
+                          <div class="absolute inset-0 bg-gradient-to-t from-[#1D2A31] via-[#1D2A31]/35 to-transparent"></div>
+                          <span class="absolute top-3 left-3 px-2 py-1 rounded-lg bg-stone-950/70 text-amber-300 text-[10px] font-bold backdrop-blur-sm"><i class="fa-solid fa-fire-flame-curved mr-1"></i>${esc(rest.name)}</span>
+                        </div>
+                        <div class="p-3.5 space-y-1.5">
+                          <div class="text-sm font-bold text-white leading-snug">${esc(bookingPreviewTitle)}</div>
+                          <div class="text-[11.5px] text-stone-300 leading-relaxed">Live slot availability, instant confirmation & zero booking fee. ${esc(rest.tagline || '')}</div>
+                          <div class="text-[10px] text-stone-400 font-mono pt-1 truncate">${esc(linkHost)} · ${esc(bookingUrl)}</div>
+                        </div>
+                      </div>
+                      <div class="flex flex-wrap gap-2 mt-3">
+                        <button onclick="copyPublicLink('booking', {}, this)" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/25 text-emerald-300 text-[11px] font-bold">
+                          <i class="fa-regular fa-copy"></i> Copy booking link
+                        </button>
+                        <button onclick="sharePublicLink('booking')" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-stone-200 text-[11px] font-bold">
+                          <i class="fa-solid fa-share-nodes"></i> Share
+                        </button>
+                        <a href="#booking" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-stone-200 text-[11px] font-bold">
+                          <i class="fa-solid fa-arrow-up-right-from-square"></i> Open page
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- QR menu link preview card -->
+                  <div class="rounded-2xl overflow-hidden bg-[#111B21] border border-white/10 shadow-xl">
+                    <div class="flex items-center gap-2.5 px-4 py-2.5 bg-[#202C33] text-[11px] text-stone-300">
+                      <span class="w-6 h-6 rounded-full bg-amber-500/25 text-amber-300 flex items-center justify-center"><i class="fa-solid fa-qrcode text-[10px]"></i></span>
+                      <span class="font-semibold">QR Table Menu Link</span>
+                      <label class="ml-auto flex items-center gap-1.5 text-[10px] text-stone-400">Table
+                        <select onchange="changeLinkHubTable(this.value)" class="bg-[#111B21] border border-white/10 rounded-lg px-2 py-1 text-[11px] font-bold text-white focus:outline-none">
+                          ${allTables.map(t => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name || t.id)}</option>`).join('')}
+                        </select>
+                      </label>
+                    </div>
+                    <div class="p-4">
+                      <div class="rounded-xl overflow-hidden border border-white/10 bg-[#1D2A31]">
+                        <div class="h-36 sm:h-40 bg-cover bg-center relative" style="background-image:url('${FOOD_IMG.paneer}');">
+                          <div class="absolute inset-0 bg-gradient-to-t from-[#1D2A31] via-[#1D2A31]/35 to-transparent"></div>
+                          <span class="absolute top-3 left-3 px-2 py-1 rounded-lg bg-stone-950/70 text-amber-300 text-[10px] font-bold backdrop-blur-sm"><i class="fa-solid fa-qrcode mr-1"></i>Table ${esc(tableId)}</span>
+                        </div>
+                        <div class="p-3.5 space-y-1.5">
+                          <div class="text-sm font-bold text-white leading-snug">${esc(qrPreviewTitle)}</div>
+                          <div class="text-[11.5px] text-stone-300 leading-relaxed">Scan the table QR, browse the live menu, add to cart and send your order straight to the kitchen. Pay at the counter or via UPI.</div>
+                          <div class="text-[10px] text-stone-400 font-mono pt-1 truncate">${esc(linkHost)} · ${esc(qrUrl)}</div>
+                        </div>
+                      </div>
+                      <div class="flex flex-wrap gap-2 mt-3">
+                        <button onclick="copyPublicLink('qr', {}, this)" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/25 text-emerald-300 text-[11px] font-bold">
+                          <i class="fa-regular fa-copy"></i> Copy QR menu link
+                        </button>
+                        <button onclick="sharePublicLink('qr')" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-stone-200 text-[11px] font-bold">
+                          <i class="fa-solid fa-share-nodes"></i> Share
+                        </button>
+                        <button onclick="openQrOrderingSite('${esc(tableId)}')" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-stone-200 text-[11px] font-bold">
+                          <i class="fa-solid fa-mobile-screen"></i> Open QR menu
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- This page preview strip -->
+                  <div class="mt-4 p-3.5 rounded-2xl bg-white/[0.04] border border-white/[0.07] flex items-center gap-3">
+                    <span class="w-9 h-9 rounded-xl bg-orange-500/15 text-orange-300 flex items-center justify-center shrink-0"><i class="fa-solid fa-share-nodes"></i></span>
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-bold text-white">Link Preview Page</div>
+                      <div class="text-[10px] font-mono text-stone-400 truncate">${esc(hubUrl)}</div>
+                    </div>
+                    <button onclick="copyPublicLink('links', {}, this)" class="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-bold shrink-0"><i class="fa-regular fa-copy mr-1"></i> Copy</button>
+                  </div>
+                </section>
+
+                <!-- All guest links -->
+                <section class="rounded-3xl border border-white/10 bg-white/[0.03] p-5 sm:p-6">
+                  <div class="mb-4">
+                    <h2 class="font-serif text-xl font-bold text-white">All Guest Links</h2>
+                    <p class="text-[11px] text-stone-400 mt-0.5">One page for bookings, menu, reviews, calls and directions — perfect for Instagram bio or WhatsApp broadcasts.</p>
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <a href="#booking" class="${quickLinkClass}">
+                      <span class="${quickIconClass} bg-orange-500/15 text-orange-300"><i class="fa-solid fa-calendar-check"></i></span>
+                      <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Book a Table</span><span class="block text-[10.5px] text-stone-400">Live availability & instant confirmation</span></span>
+                      <i class="fa-solid fa-arrow-right text-[10px] text-stone-500 group-hover:text-orange-300"></i>
+                    </a>
+                    <button onclick="openQrOrderingSite('${esc(tableId)}')" class="${quickLinkClass} text-left w-full">
+                      <span class="${quickIconClass} bg-amber-500/15 text-amber-300"><i class="fa-solid fa-qrcode"></i></span>
+                      <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Order at Table ${esc(tableId)}</span><span class="block text-[10.5px] text-stone-400">Browse menu & send to kitchen</span></span>
+                      <i class="fa-solid fa-arrow-right text-[10px] text-stone-500 group-hover:text-amber-300"></i>
+                    </button>
+                    <a href="${esc(reviewUrl)}" target="_blank" rel="noopener noreferrer" class="${quickLinkClass}">
+                      <span class="${quickIconClass} bg-yellow-500/15 text-yellow-300"><i class="fa-solid fa-star"></i></span>
+                      <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Reviews & Ratings</span><span class="block text-[10.5px] text-stone-400">${publishedReviews.length ? `${avgRating}★ from ${publishedReviews.length} guests` : 'Share your experience'}</span></span>
+                      <i class="fa-solid fa-arrow-up-right-from-square text-[10px] text-stone-500 group-hover:text-yellow-300"></i>
+                    </a>
+                    <a href="${esc(mapsUrl)}" target="_blank" rel="noopener noreferrer" class="${quickLinkClass}">
+                      <span class="${quickIconClass} bg-emerald-500/15 text-emerald-300"><i class="fa-solid fa-diamond-turn-right"></i></span>
+                      <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Get Directions</span><span class="block text-[10.5px] text-stone-400 truncate">${esc(rest.address || rest.city || 'Open in Google Maps')}</span></span>
+                      <i class="fa-solid fa-arrow-up-right-from-square text-[10px] text-stone-500 group-hover:text-emerald-300"></i>
+                    </a>
+                    ${phoneDigits ? `
+                      <a href="tel:${esc(phoneDigits)}" class="${quickLinkClass}">
+                        <span class="${quickIconClass} bg-sky-500/15 text-sky-300"><i class="fa-solid fa-phone"></i></span>
+                        <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Call Restaurant</span><span class="block text-[10.5px] text-stone-400">${esc(rest.phone || '')}</span></span>
+                        <i class="fa-solid fa-arrow-up-right-from-square text-[10px] text-stone-500 group-hover:text-sky-300"></i>
+                      </a>` : ''}
+                    <button onclick="sharePublicLink('links')" class="${quickLinkClass} text-left w-full">
+                      <span class="${quickIconClass} bg-rose-500/15 text-rose-300"><i class="fa-solid fa-share-nodes"></i></span>
+                      <span class="min-w-0 flex-1"><span class="block text-xs font-bold text-white">Share This Page</span><span class="block text-[10.5px] text-stone-400">Send all links in one message</span></span>
+                      <i class="fa-solid fa-share text-[10px] text-stone-500 group-hover:text-rose-300"></i>
+                    </button>
+                  </div>
+                </section>
+              </div>
+
+              <!-- Right: QR pass, menu preview, reviews -->
+              <div class="lg:col-span-5 space-y-6">
+                <section class="rounded-3xl border border-stone-200 bg-white p-5 text-stone-900 shadow-2xl">
+                  <div class="flex items-start justify-between gap-3">
+                    <div>
+                      <h2 class="font-serif text-lg font-bold">Table QR Pass</h2>
+                      <p class="text-[11px] text-stone-500">Guests scan to open the live menu for <strong>${esc(selectedTableLabel)}</strong>.</p>
+                    </div>
+                    <span class="px-2.5 py-1 rounded-full bg-orange-100 text-orange-700 text-[10px] font-extrabold shrink-0">${esc(selectedTable.zone || 'Dining')}</span>
+                  </div>
+                  <div class="mt-4 flex items-center gap-4">
+                    <div id="link-hub-qr" class="w-[144px] h-[144px] rounded-2xl border border-stone-200 bg-white p-3 flex items-center justify-center shrink-0 shadow-sm overflow-hidden"></div>
+                    <div class="min-w-0 space-y-1.5 text-xs">
+                      <div class="font-bold text-stone-900">${esc(selectedTableLabel)} • ${esc(selectedTable.status || 'Available')}</div>
+                      <div class="text-stone-500">Seats ${esc(selectedTable.capacity || 4)} • Table ID <span class="font-mono">${esc(tableId)}</span></div>
+                      <div class="text-[10px] text-stone-500">Table-specific link:</div>
+                      <div class="font-mono text-[9.5px] text-stone-500 break-all bg-stone-50 border border-stone-200 rounded-lg p-2">${esc(qrUrl)}</div>
+                    </div>
+                  </div>
+                  <div class="mt-4 grid grid-cols-2 gap-2">
+                    <button onclick="copyPublicLink('qr', {}, this)" class="px-3 py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold transition"><i class="fa-regular fa-copy mr-1.5"></i> Copy QR link</button>
+                    <button onclick="openQrOrderingSite('${esc(tableId)}')" class="px-3 py-2.5 rounded-xl bg-orange-50 hover:bg-orange-100 text-orange-700 text-xs font-bold transition"><i class="fa-solid fa-mobile-screen mr-1.5"></i> Open QR menu</button>
+                  </div>
+                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10px] text-stone-500">
+                    <span><i class="fa-solid fa-print mr-1"></i> Print & place on the table</span>
+                    <button onclick="copyPublicLink('booking', {}, this)" class="font-bold text-orange-700 hover:text-orange-800"><i class="fa-regular fa-copy mr-1"></i> Copy booking link</button>
+                  </div>
+                </section>
+
+                <section class="rounded-3xl border border-white/10 bg-white/[0.03] p-5 sm:p-6">
+                  <div class="flex items-center justify-between mb-4">
+                    <h2 class="font-serif text-lg font-bold text-white">Signature Menu Preview</h2>
+                    <a href="#booking" class="text-[11px] font-bold text-amber-300 hover:text-amber-200">Full menu →</a>
+                  </div>
+                  <div class="space-y-2.5">
+                    ${menuItems.map(item => `
+                      <div class="flex items-center gap-3 p-2.5 rounded-2xl bg-white/[0.04] border border-white/[0.06]">
+                        <div class="w-12 h-12 rounded-xl bg-cover bg-center shrink-0 border border-white/10" style="background-image:url('${item.image || FOOD_IMG.curry}');"></div>
+                        <div class="min-w-0 flex-1">
+                          <div class="flex items-center gap-1.5">
+                            <span class="${item.isVeg ? 'fssai-veg scale-90' : 'fssai-nonveg scale-90'}"></span>
+                            <span class="text-xs font-bold text-white truncate">${esc(item.name)}</span>
+                          </div>
+                          <div class="text-[10px] text-stone-400">${esc(item.category || 'Signature')}${item.prepTime ? ` • ${esc(item.prepTime)}` : ''}</div>
+                        </div>
+                        <span class="font-mono text-xs font-bold text-amber-300">${fmtCurrency(item.price)}</span>
+                      </div>
+                    `).join('') || `<div class="text-xs text-stone-400">Menu coming soon.</div>`}
+                  </div>
+                </section>
+
+                <section class="rounded-3xl border border-white/10 bg-white/[0.03] p-5 sm:p-6">
+                  <div class="flex items-center justify-between mb-3">
+                    <h2 class="font-serif text-lg font-bold text-white">Guest Reviews</h2>
+                    <span class="text-amber-300 text-xs font-bold">★ ${esc(String(avgRating))}</span>
+                  </div>
+                  <div class="space-y-2.5">
+                    ${publishedReviews.length ? publishedReviews.slice(0, 2).map(r => `
+                      <div class="p-3.5 rounded-2xl bg-white/[0.04] border border-white/[0.06]">
+                        <div class="flex items-center justify-between text-[11px]">
+                          <span class="font-bold text-white">${esc(r.name)}</span>
+                          <span class="text-amber-300">${'★'.repeat(Math.max(1, Math.min(5, Number(r.rating) || 5)))}</span>
+                        </div>
+                        <p class="text-[11.5px] text-stone-300 mt-1 leading-relaxed">${esc(r.message)}</p>
+                      </div>
+                    `).join('') : `<div class="text-xs text-stone-400">No published reviews yet — be the first to share your experience.</div>`}
+                  </div>
+                  <a href="#booking" class="inline-flex items-center gap-1.5 mt-3 text-[11px] font-bold text-amber-300 hover:text-amber-200">
+                    <i class="fa-solid fa-pen-to-square"></i> Write a review on the booking page
+                  </a>
+                </section>
+              </div>
+            </div>
+
+            <footer class="text-center text-[10.5px] text-stone-500 py-4 flex flex-col sm:flex-row items-center justify-center gap-2">
+              <span>© ${new Date().getFullYear()} ${esc(rest.name)} · Powered by Spice Route OS</span>
+              <span class="hidden sm:inline text-stone-700">•</span>
+              <a href="#booking" class="hover:text-amber-300">Booking Site</a>
+              <span class="text-stone-700">•</span>
+              <button onclick="copyPublicLink('links', {}, this)" class="hover:text-amber-300">Copy this page link</button>
+            </footer>
+          </main>
+        </div>
+      `;
+    }
+
+    // =====================================================================
     // MODULE 8: COMPLETE PUBLIC-FACING CUSTOMER RESERVATION WEBSITE
     // =====================================================================
     function renderPublicReservationWebsite() {
@@ -4973,9 +5472,12 @@
               <span class="px-2 py-0.5 rounded bg-white/20 font-bold">PUBLIC MICROSITE</span>
               <span>Live Customer Reservation Portal for <strong>${esc(rest.name)}</strong></span>
             </div>
-            ${currentRole()
-              ? `<button onclick="navigateTo('bookings')" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold">← Back to Restaurant OS Admin</button>`
-              : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
+            <div class="flex items-center gap-2">
+              <button onclick="openLinkHub()" class="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold"><i class="fa-solid fa-link mr-1"></i> Link Preview</button>
+              ${currentRole()
+                ? `<button onclick="navigateTo('bookings')" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold">← Back to Restaurant OS Admin</button>`
+                : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 hover:bg-stone-900 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
+            </div>
           </div>
 
           <!-- Public Navbar -->
@@ -4991,6 +5493,7 @@
                 <a href="#pub-reviews" class="hover:text-amber-400">Reviews</a>
                 <a href="#pub-gallery" class="hover:text-amber-400">Ambience</a>
                 <a href="#pub-manage" class="hover:text-amber-400">Manage Booking</a>
+                <a href="#links" class="hover:text-amber-400">Links</a>
                 <a href="#pub-book" class="px-4 py-2 rounded-full bg-amber-500 text-stone-950 font-bold hover:bg-amber-400">Reserve Table</a>
               </div>
             </div>
@@ -5396,9 +5899,14 @@
               <h2 class="text-lg font-bold text-stone-900">Contactless Table QR Ordering Studio</h2>
               <p class="text-xs text-stone-500 mt-0.5">Generate table-specific QR codes or launch the mobile self-ordering customer menu.</p>
             </div>
-            <button onclick="openQrOrderingSite('T-04')" class="px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-sm">
-              <i class="fa-solid fa-mobile-screen mr-1.5"></i> Launch Customer QR Menu Demo
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button onclick="openLinkHub()" class="px-4 py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold shadow-sm">
+                <i class="fa-solid fa-link mr-1.5"></i> Link Preview Page
+              </button>
+              <button onclick="openQrOrderingSite('T-04')" class="px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-sm">
+                <i class="fa-solid fa-mobile-screen mr-1.5"></i> Launch Customer QR Menu Demo
+              </button>
+            </div>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
@@ -5406,10 +5914,16 @@
               <div class="bg-white p-4 rounded-2xl border border-stone-200/90 shadow-xs flex flex-col items-center text-center">
                 <div class="font-extrabold text-sm text-stone-900">${esc(t.name)}</div>
                 <div class="text-[11px] text-stone-500 mb-3">${esc(t.zone)} • ${t.capacity} Seats</div>
-                <div id="qr-box-${t.id}" class="p-2.5 bg-white border border-stone-200 rounded-xl mb-3 flex items-center justify-center min-h-[116px]"></div>
-                <button onclick="openQrOrderingSite('${t.id}')" class="w-full py-2 rounded-xl bg-stone-900 hover:bg-orange-600 text-white text-xs font-bold transition">
-                  Simulate Scan (${esc(t.name)})
-                </button>
+                <div id="qr-box-${t.id}" class="p-2.5 bg-white border border-stone-200 rounded-xl mb-2 flex items-center justify-center min-h-[116px]"></div>
+                <div class="text-[9px] font-mono text-stone-400 mb-2.5 truncate max-w-full px-1" title="${esc(buildPublicLink('qr', { tableId: t.id }).url)}">#qr/${esc(t.id)}</div>
+                <div class="w-full grid grid-cols-2 gap-1.5">
+                  <button onclick="openQrOrderingSite('${esc(t.id)}')" class="py-2 rounded-xl bg-stone-900 hover:bg-orange-600 text-white text-[11px] font-bold transition">
+                    Open QR
+                  </button>
+                  <button onclick="copyPublicLink('qr', { tableId: '${esc(t.id)}' }, this)" class="py-2 rounded-xl bg-orange-50 hover:bg-orange-100 text-orange-700 text-[11px] font-bold transition">
+                    Copy Link
+                  </button>
+                </div>
               </div>
             `).join('')}
           </div>
@@ -5423,11 +5937,12 @@
         const el = document.getElementById(`qr-box-${t.id}`);
         if (el) {
           el.innerHTML = '';
+          const qrUrl = buildPublicLink('qr', { tableId: t.id }).url;
           new QRCode(el, {
-            text: `https://agentx-pos.app/menu?rest=${STATE.ui.activeRestaurantId}&table=${t.id}`,
+            text: qrUrl,
             width: 96,
             height: 96,
-            colorDark: '#0F172A',
+            colorDark: '#1A1411',
             colorLight: '#FFFFFF'
           });
         }
@@ -5453,10 +5968,12 @@
           <!-- Top Admin Switcher Bar -->
           <div class="w-full bg-orange-600 text-white px-4 py-2 text-xs flex items-center justify-between sticky top-0 z-50">
             <span><strong>QR DINE-IN SIMULATOR</strong> • Scanning Table <strong>${esc(tableId)}</strong></span>
-            ${currentRole()
-              ? `<button onclick="navigateTo('qr_ordering')" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold">← Exit QR View</button>`
-              : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
-          </div>
+            <div class="flex items-center gap-2">
+              <button onclick="openLinkHub()" class="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold"><i class="fa-solid fa-link mr-1"></i> Links</button>
+              ${currentRole()
+                ? `<button onclick="navigateTo('qr_ordering')" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold">← Exit QR View</button>`
+                : `<button onclick="openLoginPage()" class="px-3 py-1 rounded-lg bg-stone-950 text-white font-bold"><i class="fa-solid fa-lock mr-1"></i> Staff Sign In</button>`}
+            </div>
 
           <!-- Mobile Phone Frame Container -->
           <div class="w-full max-w-md bg-white min-h-screen shadow-2xl border-x border-stone-200 flex flex-col justify-between pb-40">
@@ -7289,7 +7806,7 @@
     // Boot Application
     window.addEventListener('hashchange', () => {
       const h = (location.hash || '').replace(/^#/, '');
-      if (h === 'booking' || h.startsWith('qr/') || h === 'login' || h === '' || h === 'admin') {
+      if (h === 'booking' || h === 'links' || h === 'preview' || h.startsWith('qr/') || h === 'login' || h === '' || h === 'admin') {
         applyHashRoute();
         renderApp();
       }
