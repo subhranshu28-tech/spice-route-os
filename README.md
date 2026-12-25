@@ -8,7 +8,9 @@ A polished, single-file restaurant operations demo built from the uploaded **Age
 
 ## What's inside
 
-- **22 admin modules** grouped into Command & SaaS, Front of House & POS, Reservations & Digital, Catalog & Supply Chain, People & CRM, and Finance & Configuration, plus a **Link Preview Page** (`#links`) in the sidebar.
+- **22 admin modules** for a single restaurant, grouped into Command Centre, Front of House & POS, Reservations & Digital, Catalog & Supply Chain, People & CRM, and Finance & Configuration, including the **Kitchen Dashboard** (`KDS`) and a **Link Preview Page** (`#links`) in the sidebar.
+- **Single restaurant only** — seeded for **Spice Route Bistro** with its own profile, GSTIN, UPI ID and settings (no multi-tenant, multi-branch or SaaS subscription modules).
+- **Kitchen Dashboard** (`KDS`) — live KOT tickets from POS & QR ordering with Accept / Preparing / Ready / Complete actions, timers and item notes.
 - **Public customer experiences (persisted via public APIs)**
   - Table reservation microsite (`#booking`) with live table availability, booking confirmation, booking lookup by ID, reschedule (+1 hr) / cancel and guest reviews.
   - Table QR menu (`#qr/T-04`) with cart, dine-in order placement (server-priced from the menu), payment choice, automatic KOT job and guest feedback. Table QR codes encode the real live URL (`#qr/<tableId>`).
@@ -33,15 +35,14 @@ A polished, single-file restaurant operations demo built from the uploaded **Age
 - **Settings** for restaurant profile, GST, UPI ID, Google review link and **POS Printer** (paper width, connection mode, host/port, auto-print bill/KOT, copies).
 - **Print Centre** (under *Front of House & POS*) with live printer status, print queue/history stored in SQLite, test print, one-click reprint and mark-printed actions.
 - **Server-authoritative billing** — every POS order is re-priced on the server (GST/CGST/SGST, discounts, sequential `ORD-####`, `INV-YYYY-####`, `KOT-####`) and persisted to SQLite.
-- **Switching outlets** between three seeded demo restaurants.
 
 ## Demo credentials
 
 | Role | Name | Login email | PIN | Access |
 |---|---|---|---|---|
-| Owner | Vikram (Owner) | `owner@spiceroute.in` | `2468` | All modules, settings, subscription, reviews, staff logins, refunds |
-| Manager | Rohan (Manager) | `manager@spiceroute.in` | `1357` | Operations, inventory, reviews, reports, refunds (no settings/subscription) |
-| Staff | Ananya (Staff) | `staff@spiceroute.in` | `1111` | Dashboard, POS, orders, KDS, tables, bookings, QR, menu, attendance, CRM |
+| Owner | Vikram (Owner) | `owner@spiceroute.in` | `2468` | All modules, settings, reviews, staff logins, refunds |
+| Manager | Rohan (Manager) | `manager@spiceroute.in` | `1357` | Operations, inventory, reviews, reports, refunds (no settings) |
+| Staff | Ananya (Staff) | `staff@spiceroute.in` | `1111` | Dashboard, POS, orders, Kitchen Dashboard (KDS), tables, bookings, QR, menu, attendance, CRM |
 
 The app opens on the **staff sign-in page** — you can sign in with the email (or staff ID, e.g. `U-1`) and PIN, or click a demo account card to autofill the credentials. When the backend is running, PINs are verified server-side and redacted from API responses; when running as a static build without the backend, demo PINs are checked in the browser. You can add or edit login accounts from **Staff & Roles → Workspace Login Accounts** as the Owner.
 
